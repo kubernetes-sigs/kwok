@@ -34,8 +34,16 @@ func NewHeap[K cmp.Ordered, T comparable]() *Heap[K, T] {
 	}
 }
 
-// Push adds an item to the queue.
+// Push adds an item to the queue. Pushing an item that is already queued
+// reschedules it under the new key instead of adding a second entry, so
+// Remove and Pop still address the single entry the caller can see.
 func (h *Heap[K, T]) Push(key K, data T) {
+	if entry, ok := h.indexes[data]; ok && entry.index >= 0 {
+		entry.key = key
+		heap.Fix(&h.entries, entry.index)
+		return
+	}
+
 	entry := &waitEntry[K, T]{key: key, data: data}
 	heap.Push(&h.entries, entry)
 	h.indexes[data] = entry

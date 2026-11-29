@@ -143,3 +143,43 @@ func TestRemoveFromEmptyHeap(t *testing.T) {
 		t.Errorf("Len() = %d; want 0", h.Len())
 	}
 }
+
+func TestPushExistingItemReschedules(t *testing.T) {
+	h := NewHeap[int64, string]()
+
+	h.Push(2, "a")
+	h.Push(1, "a")
+	h.Push(3, "b")
+
+	if got := h.Len(); got != 2 {
+		t.Fatalf("Len() = %d, want 2 after rescheduling a", got)
+	}
+
+	k, v, ok := h.Pop()
+	if !ok || v != "a" || k != 1 {
+		t.Fatalf("first Pop() = (%v, %v, %v), want (1, a, true)", k, v, ok)
+	}
+
+	if !h.Remove("b") {
+		t.Fatal("Remove(b) = false, want true")
+	}
+	if got := h.Len(); got != 0 {
+		t.Errorf("Len() = %d, want 0", got)
+	}
+}
+
+func TestRemoveAfterDuplicatePushLeavesNoGhost(t *testing.T) {
+	h := NewHeap[int64, string]()
+
+	h.Push(1, "a")
+	h.Push(2, "a")
+	if !h.Remove("a") {
+		t.Fatal("Remove(a) = false, want true")
+	}
+	if got := h.Len(); got != 0 {
+		t.Errorf("Len() = %d after removing a, want 0", got)
+	}
+	if _, _, ok := h.Pop(); ok {
+		t.Error("Pop() returned an entry after the only item was removed")
+	}
+}
