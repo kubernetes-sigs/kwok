@@ -85,6 +85,12 @@ ClusterExec has an additional `selector` field for specifying the target pods to
 
 The `execs` field of ClusterExec has the same semantic with the one in Exec.
 
+{{< hint "info" >}}
+`kwokctl create cluster` applies a default ClusterExec that selects every pod, so `kubectl exec` works out of the box.
+The command runs locally, in the environment of the `kwok` process.
+It is only applied when your configuration has no ClusterExec of its own.
+{{< /hint >}}
+
 ## Examples
 
 <img width="700px" src="/img/demo/exec.svg">

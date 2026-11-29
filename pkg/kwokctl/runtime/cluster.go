@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 
+	defaultexec "sigs.k8s.io/kwok/kustomize/exec"
 	"sigs.k8s.io/kwok/kustomize/metrics/resource"
 	"sigs.k8s.io/kwok/kustomize/metrics/usage"
 	nodefast "sigs.k8s.io/kwok/kustomize/stage/node/fast"
@@ -261,7 +262,15 @@ func (c *Cluster) Save(ctx context.Context) error {
 
 	if !slices.Contains(conf.Options.EnableCRDs, v1alpha1.ClusterExecKind) {
 		stages := config.FilterWithTypeFromContext[*internalversion.ClusterExec](ctx)
-		objs = appendIntoInternalObjects(objs, stages...)
+		if len(stages) != 0 {
+			objs = appendIntoInternalObjects(objs, stages...)
+		} else {
+			defaultClusterExec, err := config.UnmarshalWithType[*internalversion.ClusterExec, string](defaultexec.DefaultClusterExec)
+			if err != nil {
+				return err
+			}
+			objs = appendIntoInternalObjects(objs, defaultClusterExec)
+		}
 	}
 
 	if !slices.Contains(conf.Options.EnableCRDs, v1alpha1.LogsKind) {
