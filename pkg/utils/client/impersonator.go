@@ -39,6 +39,9 @@ type TypedClientImpersonator interface {
 }
 
 func (g *clientset) ImpersonateDynamic(impersonateConfig rest.ImpersonationConfig) (dynamic.Interface, error) {
+	g.impersonationMut.Lock()
+	defer g.impersonationMut.Unlock()
+
 	if cli, ok := g.impersonationDynamicCache[impersonateConfig.UserName]; ok {
 		return cli, nil
 	}
@@ -60,6 +63,9 @@ func (g *clientset) ImpersonateDynamic(impersonateConfig rest.ImpersonationConfi
 }
 
 func (g *clientset) ImpersonateTyped(impersonateConfig rest.ImpersonationConfig) (kubernetes.Interface, error) {
+	g.impersonationMut.Lock()
+	defer g.impersonationMut.Unlock()
+
 	if cli, ok := g.impersonationTypedCache[impersonateConfig.UserName]; ok {
 		return cli, nil
 	}
