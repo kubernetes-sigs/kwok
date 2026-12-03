@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"slices"
 
-	defaultexec "sigs.k8s.io/kwok/kustomize/exec"
+	execlocal "sigs.k8s.io/kwok/kustomize/exec/local"
 	"sigs.k8s.io/kwok/kustomize/metrics/resource"
 	"sigs.k8s.io/kwok/kustomize/metrics/usage"
 	nodefast "sigs.k8s.io/kwok/kustomize/stage/node/fast"
@@ -265,7 +265,7 @@ func (c *Cluster) Save(ctx context.Context) error {
 		if len(stages) != 0 {
 			objs = appendIntoInternalObjects(objs, stages...)
 		} else {
-			defaultClusterExec, err := config.UnmarshalWithType[*internalversion.ClusterExec, string](defaultexec.DefaultClusterExec)
+			defaultClusterExec, err := getDefaultClusterExec()
 			if err != nil {
 				return err
 			}
@@ -345,6 +345,10 @@ func getDefaultPodStages() ([]config.InternalObject, error) {
 		podfast.DefaultPodComplete,
 		podfast.DefaultPodDelete,
 	}, config.UnmarshalWithType[config.InternalObject, string])
+}
+
+func getDefaultClusterExec() (*internalversion.ClusterExec, error) {
+	return config.UnmarshalWithType[*internalversion.ClusterExec, string](execlocal.DefaultClusterExecLocal)
 }
 
 // GetComponent returns the component by name

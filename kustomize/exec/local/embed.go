@@ -14,15 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package exec contains the default exec rules for kwok.
-package exec
+// Package local contains the default exec for kwok.
+package local
 
 import (
 	_ "embed"
 )
 
 var (
-	// DefaultClusterExec is the default cluster exec yaml.
-	//go:embed cluster-exec.yaml
-	DefaultClusterExec string
+	// DefaultClusterExecLocal is the default cluster exec yaml.
+	//go:embed cluster-exec-local.yaml
+	DefaultClusterExecLocal string
 )
