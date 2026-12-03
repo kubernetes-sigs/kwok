@@ -53,6 +53,12 @@ jobs:
       if: steps.list-changed.outputs.changed == 'true'
       uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
 
+    # Charts are installed in alphabetical order, so charts of kwok resources
+    # such as exec-local can come before the kwok chart that ships the CRDs.
+    - name: Install kwok CRDs
+      if: steps.list-changed.outputs.changed == 'true'
+      run: kubectl apply -k ./kustomize/crd
+
     - name: Run chart-testing (install)
       if: steps.list-changed.outputs.changed == 'true'
       run: ct install --all --config ./.ct.yaml
