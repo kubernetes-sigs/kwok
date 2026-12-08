@@ -55,7 +55,7 @@ jobs:
 
     - name: Run chart-testing (install)
       if: steps.list-changed.outputs.changed == 'true'
-      run: ct install --all --config ./.ct.yaml
+      run: ct install --config ./.ct.yaml
 
   linter-artifacthub:
     runs-on: ubuntu-latest

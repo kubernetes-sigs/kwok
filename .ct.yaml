@@ -10,3 +10,9 @@ helm-extra-args: --timeout 800s
 
 chart-dirs:
 - charts
+
+charts:
+- charts/kwok
+- charts/stage-fast
+- charts/metrics-usage
+- charts/exec-local
