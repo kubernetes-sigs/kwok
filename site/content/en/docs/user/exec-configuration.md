@@ -116,5 +116,5 @@ directly on the host for the binary runtime of `kwokctl`, or inside the `kwok-co
 [exec-local]: https://github.com/kubernetes-sigs/kwok/tree/main/kustomize/exec/local
 [kwok-in-cluster]: {{< relref "/docs/user/kwok-in-cluster" >}}
 [configuration]: {{< relref "/docs/user/configuration" >}}
-[Exec]: {{< relref "/docs/generated/apis" >}}#kwok.x-k8s.io/v1alpha1.Exec
-[ClusterExec]: {{< relref "/docs/generated/apis" >}}#kwok.x-k8s.io/v1alpha1.ClusterExec
+[Exec]: {{< relref "/docs/generated/apis#kwok.x-k8s.io/v1alpha1.Exec" >}}
+[ClusterExec]: {{< relref "/docs/generated/apis#kwok.x-k8s.io/v1alpha1.ClusterExec" >}}
