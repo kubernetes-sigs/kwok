@@ -81,6 +81,9 @@ spec:
       {{ with $podIPs }}
       podIP: {{ index . 0 | Quote }}
       podIPs:
+      {{ if $.status.podIPs }}
+      - $patch: replace
+      {{ end }}
       {{ range . }}
       - ip: {{ . | Quote }}
       {{ end }}
