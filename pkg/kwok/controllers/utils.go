@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -30,10 +31,14 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 
+	"sigs.k8s.io/kwok/pkg/log"
 	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
+	utilsmaps "sigs.k8s.io/kwok/pkg/utils/maps"
 	utilsnet "sigs.k8s.io/kwok/pkg/utils/net"
+	"sigs.k8s.io/kwok/pkg/utils/queue"
 	"sigs.k8s.io/kwok/pkg/utils/wait"
 )
 
@@ -122,6 +127,81 @@ type resourceStageJob[T any] struct {
 	// StepIndex is used to record what has been executed.
 	// Must be initialized to 0.
 	StepIndex *uint64
+}
+
+// resourceVersioned is the subset of a resource needed to order stage jobs by
+// resourceVersion. It is satisfied by typed Kubernetes objects and by
+// *unstructured.Unstructured alike.
+type resourceVersioned interface {
+	comparable
+	GetResourceVersion() string
+}
+
+// scheduleStageJob schedules job for job.Key on the delay queue, keeping the
+// mapping and the queue in sync.
+//
+// The mapping is read and claimed with a single LoadOrStore, so an absent key
+// is inserted without a separate Load. When the key is present, the incoming
+// job is compared with the scheduled one by resourceVersion: a version that is
+// not newer discards the incoming job and leaves the mapping and the queue
+// untouched, because the concurrent schedule stands. Otherwise the mapping is
+// committed with CompareAndSwap; a failed swap means the entry changed
+// concurrently, so the load-decide-commit is retried against the new entry. On
+// a committed replacement the old queue entry is canceled before the new one
+// is added.
+// resourceVersion is compared with
+// k8s.io/apimachinery/pkg/util/resourceversion.CompareResourceVersion;
+// unparseable values fail the comparison and fall back to replacing.
+func scheduleStageJob[T resourceVersioned](
+	ctx context.Context,
+	mapping *utilsmaps.SyncMap[string, resourceStageJob[T]],
+	delayQueue queue.WeightDelayingQueue[resourceStageJob[T]],
+	job resourceStageJob[T],
+	delay time.Duration,
+	weight int,
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			// Graceful shutdown: do not keep retrying forever.
+			return
+		default:
+		}
+
+		old, loaded := mapping.LoadOrStore(job.Key, job)
+		if !loaded {
+			// Absent key: stored by this call, so there is nothing scheduled
+			// to compare with or cancel.
+			delayQueue.AddWeightAfter(job, weight, delay)
+			return
+		}
+
+		compare, err := resourceversion.CompareResourceVersion(job.Resource.GetResourceVersion(), old.Resource.GetResourceVersion())
+		if err == nil && compare <= 0 {
+			logger := log.FromContext(ctx)
+			logger.Debug("Discard stage job, resourceVersion is not newer",
+				"key", job.Key,
+				"stage", job.Stage.Name(),
+				"resourceVersion", job.Resource.GetResourceVersion(),
+				"scheduledResourceVersion", old.Resource.GetResourceVersion(),
+			)
+			return
+		}
+
+		if !mapping.CompareAndSwap(job.Key, old, job) {
+			// The entry changed concurrently; read it again and decide again.
+			continue
+		}
+
+		if !delayQueue.Cancel(old) {
+			logger := log.FromContext(ctx)
+			logger.Debug("Failed to cancel stage",
+				"stage", job.Stage.Name(),
+			)
+		}
+		delayQueue.AddWeightAfter(job, weight, delay)
+		return
+	}
 }
 
 // defaultBackoff provides a backoff setting for kwok controllers to apply failed jobs
