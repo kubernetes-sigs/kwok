@@ -31,6 +31,7 @@ stages:
         phase: Running
         podIP: <0 of PodIPsWith("node", false, "", "pod-pending", "")>
         podIPs:
+        - $patch: replace
         - ip: <0 of PodIPsWith("node", false, "", "pod-pending", "")>
         - ip: <1 of PodIPsWith("node", false, "", "pod-pending", "")>
         startTime: <Now>
