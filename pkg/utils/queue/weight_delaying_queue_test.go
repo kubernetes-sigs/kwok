@@ -85,3 +85,35 @@ func TestCancelWithNonExistingItem(t *testing.T) {
 		t.Fatal("expected false, got true")
 	}
 }
+
+// TestAddWeightAfterSameItemKeepsEarlierDeadline tests that adding an item
+// that is already waiting keeps a single entry with the earlier deadline, so
+// it does not block the items queued behind it.
+func TestAddWeightAfterSameItemKeepsEarlierDeadline(t *testing.T) {
+	fakeClock := fakeclock.NewFakeClock(time.Now())
+	pdq := NewWeightDelayingQueue[string](fakeClock)
+
+	pdq.AddWeightAfter("foo", 1, 2*time.Second)
+	pdq.AddWeightAfter("foo", 1, 1*time.Second)
+	pdq.AddWeightAfter("bar", 1, 3*time.Second)
+
+	fakeClock.Step(1500 * time.Millisecond)
+	err := checkLength(pdq, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, ok := pdq.Get()
+	if !ok || x != "foo" {
+		t.Fatalf("expected foo, got %s", x)
+	}
+
+	fakeClock.Step(2 * time.Second)
+	err = checkLength(pdq, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, ok = pdq.Get()
+	if !ok || x != "bar" {
+		t.Fatalf("expected bar, got %s", x)
+	}
+}

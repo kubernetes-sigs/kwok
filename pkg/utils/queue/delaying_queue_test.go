@@ -102,6 +102,42 @@ func TestAddTwo(t *testing.T) {
 	}
 }
 
+// TestAddAfterSameItemKeepsEarlierDeadline tests that adding an item that is
+// already waiting keeps a single entry with the earlier deadline.
+func TestAddAfterSameItemKeepsEarlierDeadline(t *testing.T) {
+	fakeClock := fakeclock.NewFakeClock(time.Now())
+	dq := NewDelayingQueue[string](fakeClock)
+
+	dq.AddAfter("foo", 2*time.Second)
+	dq.AddAfter("foo", 1*time.Second)
+	dq.AddAfter("foo", 3*time.Second)
+	dq.AddAfter("bar", 4*time.Second)
+
+	fakeClock.Step(1500 * time.Millisecond)
+	err := checkLength(dq, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, ok := dq.Get()
+	if !ok || x != "foo" {
+		t.Fatalf("expected foo, got %s", x)
+	}
+
+	fakeClock.Step(3 * time.Second)
+	err = checkLength(dq, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, ok = dq.Get()
+	if !ok || x != "bar" {
+		t.Fatalf("expected bar, got %s", x)
+	}
+	err = checkIncreased(dq)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 type length interface {
 	Len() int
 }

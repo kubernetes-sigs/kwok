@@ -35,6 +35,8 @@ func NewHeap[K cmp.Ordered, T comparable]() *Heap[K, T] {
 }
 
 // Push adds an item to the queue.
+// The item must not already be in the queue: callers that may add it again
+// should check with Get and decide whether to keep or Remove the existing entry.
 func (h *Heap[K, T]) Push(key K, data T) {
 	entry := &waitEntry[K, T]{key: key, data: data}
 	heap.Push(&h.entries, entry)
@@ -58,6 +60,15 @@ func (h *Heap[K, T]) Peek() (k K, v T, ok bool) {
 	}
 	item := h.entries[0]
 	return item.key, item.data, true
+}
+
+// Get returns the key of an item if it is in the queue.
+func (h *Heap[K, T]) Get(data T) (k K, ok bool) {
+	entry, ok := h.indexes[data]
+	if !ok {
+		return k, false
+	}
+	return entry.key, true
 }
 
 // Remove removes an item from the queue.
