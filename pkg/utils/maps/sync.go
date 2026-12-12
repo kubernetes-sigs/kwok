@@ -79,6 +79,13 @@ func (m *SyncMap[K, V]) Swap(key K, value V) (V, bool) {
 	return v.(V), loaded
 }
 
+// CompareAndSwap atomically replaces the value for key with new when the
+// current value equals old, and fails when the key is absent. It reports
+// whether the swap happened. Values must be comparable.
+func (m *SyncMap[K, V]) CompareAndSwap(key K, old, new V) bool {
+	return m.m.CompareAndSwap(key, old, new)
+}
+
 // Size returns the number of items in the map.
 func (m *SyncMap[K, V]) Size() int {
 	size := 0

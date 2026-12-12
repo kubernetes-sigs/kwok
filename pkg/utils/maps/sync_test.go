@@ -297,6 +297,48 @@ func TestSyncMap_Size(t *testing.T) {
 	}
 }
 
+func TestSyncMap_CompareAndSwap(t *testing.T) {
+	m := &SyncMap[string, string]{}
+
+	// absent key fails, like sync.Map.CompareAndSwap
+	if m.CompareAndSwap("key", "old", "new") {
+		t.Errorf("CompareAndSwap on absent key = true, want false")
+	}
+	m.Store("key", "value")
+	// matching old swaps
+	if !m.CompareAndSwap("key", "value", "new") {
+		t.Errorf("CompareAndSwap(matching old) = false, want true")
+	}
+	// mismatched old fails and keeps the current value
+	if m.CompareAndSwap("key", "value", "other") {
+		t.Errorf("CompareAndSwap(mismatched old) = true, want false")
+	}
+	if v, _ := m.Load("key"); v != "new" {
+		t.Errorf("Load() = %q, want %q", v, "new")
+	}
+	// after deletion, CompareAndSwap fails again
+	m.Delete("key")
+	if m.CompareAndSwap("key", "new", "value") {
+		t.Errorf("CompareAndSwap after Delete = true, want false")
+	}
+}
+
+func TestSyncMap_LoadOrStore_absent(t *testing.T) {
+	m := &SyncMap[string, string]{}
+
+	// absent key stores and reports loaded=false
+	if _, loaded := m.LoadOrStore("key", "value"); loaded {
+		t.Errorf("LoadOrStore on absent key loaded = true, want false")
+	}
+	if v, _ := m.Load("key"); v != "value" {
+		t.Errorf("Load() = %q, want %q", v, "value")
+	}
+	// present key keeps the existing value and reports loaded=true
+	if v, loaded := m.LoadOrStore("key", "other"); !loaded || v != "value" {
+		t.Errorf("LoadOrStore on present key = (%q, %t), want (%q, true)", v, loaded, "value")
+	}
+}
+
 func TestSyncMap_Store(t *testing.T) {
 	type args[K comparable, V any] struct {
 		key   K

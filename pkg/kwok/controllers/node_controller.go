@@ -600,14 +600,5 @@ func (c *NodeController) funcNodePort() int {
 
 // addStageJob adds a stage to be applied into the underlying weight delay queue and the associated helper map
 func (c *NodeController) addStageJob(ctx context.Context, job resourceStageJob[*corev1.Node], delay time.Duration, weight int) {
-	old, loaded := c.delayQueueMapping.Swap(job.Key, job)
-	if loaded {
-		if !c.delayQueue.Cancel(old) {
-			logger := log.FromContext(ctx)
-			logger.Debug("Failed to cancel stage",
-				"stage", job.Stage.Name(),
-			)
-		}
-	}
-	c.delayQueue.AddWeightAfter(job, weight, delay)
+	scheduleStageJob(ctx, &c.delayQueueMapping, c.delayQueue, job, delay, weight)
 }
