@@ -77,12 +77,22 @@ spec:
       - ip: {{ . | Quote }}
       {{ end }}
       {{ end }}
+      {{ if .status.podIP }}
+      podIP: {{ .status.podIP | Quote }}
+      {{ with .status.podIPs }}
+      podIPs:
+      {{ range . }}
+      - ip: {{ .ip | Quote }}
+      {{ end }}
+      {{ end }}
+      {{ else }}
       {{ $podIPs := PodIPsWith .spec.nodeName ( or .spec.hostNetwork false ) ( or .metadata.uid "" ) ( or .metadata.name "" ) ( or .metadata.namespace "" ) }}
       {{ with $podIPs }}
       podIP: {{ index . 0 | Quote }}
       podIPs:
       {{ range . }}
       - ip: {{ . | Quote }}
+      {{ end }}
       {{ end }}
       {{ end }}
       phase: Running

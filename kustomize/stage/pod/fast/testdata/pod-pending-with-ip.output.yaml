@@ -1,0 +1,40 @@
+apiGroup: v1
+kind: Pod
+name: pod-pending-with-ip
+stages:
+- next:
+  - data:
+      status:
+        conditions:
+        - lastTransitionTime: <Now>
+          status: "True"
+          type: Initialized
+        - lastTransitionTime: <Now>
+          status: "True"
+          type: Ready
+        - lastTransitionTime: <Now>
+          status: "True"
+          type: ContainersReady
+        containerStatuses:
+        - image: image
+          name: container
+          ready: true
+          restartCount: 0
+          state:
+            running:
+              startedAt: <Now>
+        hostIP: <0 of NodeIPsWith("node")>
+        hostIPs:
+        - ip: <0 of NodeIPsWith("node")>
+        - ip: <1 of NodeIPsWith("node")>
+        initContainerStatuses: null
+        phase: Running
+        podIP: 10.0.0.1
+        podIPs:
+        - ip: 10.0.0.1
+        startTime: <Now>
+    kind: patch
+    subresource: status
+    type: application/merge-patch+json
+  stage: pod-ready
+  weight: 0
