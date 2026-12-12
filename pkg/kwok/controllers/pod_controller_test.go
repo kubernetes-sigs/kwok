@@ -48,6 +48,8 @@ const (
 
 	secondNodeIP  = "172.0.0.1"
 	secondPodCIDR = "172.100.0.0/24"
+
+	existingPodIP = "10.244.0.99"
 )
 
 func TestPodController(t *testing.T) {
@@ -138,6 +140,27 @@ func TestPodController(t *testing.T) {
 			},
 			Status: corev1.PodStatus{
 				Phase: corev1.PodPending,
+			},
+		},
+		&corev1.Pod{
+			Name:              "pod-with-existing-ip",
+			Namespace:         "default",
+			CreationTimestamp: metav1.Now(),
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  "test-container",
+						Image: "test-image",
+					},
+				},
+				NodeName: "node0",
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodPending,
+				PodIP: existingPodIP,
+				PodIPs: []corev1.PodIP{
+					{IP: existingPodIP},
+				},
 			},
 		},
 	)
@@ -298,8 +321,8 @@ func TestPodController(t *testing.T) {
 		if err != nil {
 			return false, fmt.Errorf("list pods error: %w", err)
 		}
-		if len(list.Items) != 5 {
-			return false, fmt.Errorf("want 5 pods, got %d", len(list.Items))
+		if len(list.Items) != 6 {
+			return false, fmt.Errorf("want 6 pods, got %d", len(list.Items))
 		}
 
 		for index, pod := range list.Items {
@@ -338,6 +361,16 @@ func TestPodController(t *testing.T) {
 	}, wait.WithContinueOnError(5))
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Verify existing podIP/podIPs is replaced rather than merged with a duplicate IP.
+	existingIPPod, err := clientset.CoreV1().Pods("default").Get(ctx, "pod-with-existing-ip", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(fmt.Errorf("get pod-with-existing-ip error: %w", err))
+	}
+	if len(existingIPPod.Status.PodIPs) != 1 || existingIPPod.Status.PodIP == existingPodIP || existingIPPod.Status.PodIPs[0].IP != existingIPPod.Status.PodIP {
+		t.Fatal(fmt.Errorf("want pod %s podIP replaced from %s with single matching podIPs entry, got podIP=%s podIPs=%v",
+			existingIPPod.Name, existingPodIP, existingIPPod.Status.PodIP, existingIPPod.Status.PodIPs))
 	}
 
 	pod1, err := clientset.CoreV1().Pods("default").Get(ctx, "pod1", metav1.GetOptions{})
@@ -379,8 +412,8 @@ func TestPodController(t *testing.T) {
 		if err != nil {
 			return false, fmt.Errorf("list pods error: %w", err)
 		}
-		if len(list.Items) != 4 {
-			return false, fmt.Errorf("want 4 pods, got %d", len(list.Items))
+		if len(list.Items) != 5 {
+			return false, fmt.Errorf("want 5 pods, got %d", len(list.Items))
 		}
 		return true, nil
 	}, wait.WithContinueOnError(10))
