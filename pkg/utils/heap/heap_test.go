@@ -143,3 +143,21 @@ func TestRemoveFromEmptyHeap(t *testing.T) {
 		t.Errorf("Len() = %d; want 0", h.Len())
 	}
 }
+
+func TestGet(t *testing.T) {
+	h := NewHeap[int, string]()
+	h.Push(3, "three")
+	h.Push(1, "one")
+
+	if key, ok := h.Get("three"); !ok || key != 3 {
+		t.Errorf("Get(three) = %d, %t; want 3, true", key, ok)
+	}
+	if _, ok := h.Get("two"); ok {
+		t.Errorf("Get(two) ok = true; want false")
+	}
+
+	h.Pop()
+	if _, ok := h.Get("one"); ok {
+		t.Errorf("Get(one) after Pop ok = true; want false")
+	}
+}

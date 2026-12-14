@@ -79,6 +79,15 @@ func (q *weightDelayingQueue[T]) AddWeightAfter(item T, weight int, duration tim
 	k := q.clock.Now().Add(duration).UnixNano()
 
 	q.mut.Lock()
+	// If the item is already waiting, keep the earlier deadline, as the
+	// client-go delaying queue does.
+	if h, old, ok := q.find(item); ok {
+		if old <= k {
+			q.mut.Unlock()
+			return
+		}
+		h.Remove(item)
+	}
 	if weight <= 0 {
 		q.heap.Push(k, item)
 	} else {
@@ -93,6 +102,19 @@ func (q *weightDelayingQueue[T]) AddWeightAfter(item T, weight int, duration tim
 	case q.signal <- struct{}{}:
 	default:
 	}
+}
+
+// find returns the heap that holds the item and its key. q.mut must be held.
+func (q *weightDelayingQueue[T]) find(item T) (*heap.Heap[int64, T], int64, bool) {
+	if k, ok := q.heap.Get(item); ok {
+		return q.heap, k, true
+	}
+	for _, h := range q.heaps {
+		if k, ok := h.Get(item); ok {
+			return h, k, true
+		}
+	}
+	return nil, 0, false
 }
 
 func (q *weightDelayingQueue[T]) loopWorker() {

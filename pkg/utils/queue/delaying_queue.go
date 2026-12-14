@@ -76,6 +76,15 @@ func (q *delayingQueue[T]) AddAfter(item T, duration time.Duration) {
 	k := q.clock.Now().Add(duration).UnixNano()
 
 	q.mut.Lock()
+	// If the item is already waiting, keep the earlier deadline, as the
+	// client-go delaying queue does.
+	if old, ok := q.heap.Get(item); ok {
+		if old <= k {
+			q.mut.Unlock()
+			return
+		}
+		q.heap.Remove(item)
+	}
 	q.heap.Push(k, item)
 	q.mut.Unlock()
 
