@@ -1,0 +1,9 @@
+name: Applied Computing Research Labs
+description: We develop SimKube, a Kubernetes simulator on top of KWOK with support for simulations over time
+contacts:
+- drmorr0
+links:
+- name: "Using SimKube: Comparing Kubernetes Cluster Autoscaler and Karpenter"
+  url: https://blog.appliedcomputing.io/p/using-simkube-10-comparing-kubernetes
+- name: SimKube Website
+  url: https://simkube.dev/
