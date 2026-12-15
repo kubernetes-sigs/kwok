@@ -86,7 +86,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-ip= \
   --node-name=localhost \
   --node-port=10247 \
-  --server-address=0.0.0.0:10247 \
+  --server-address=127.0.0.1:10247 \
   --node-lease-duration-seconds=200 \
   --tracing-endpoint=127.0.0.1:32764 \
   --tracing-sampling-rate-per-million=1000000 \
