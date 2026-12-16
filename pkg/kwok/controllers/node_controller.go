@@ -63,7 +63,7 @@ type NodeController struct {
 	onNodeUnmanagedFunc                   func(nodeName string)
 	nodesSets                             utilsmaps.SyncMap[string, *NodeInfo]
 	renderer                              gotpl.Renderer
-	preprocessChan                        chan *corev1.Node
+	preprocessChan                        chan objectEvent[*corev1.Node]
 	playStageParallelism                  uint
 	lifecycle                             resources.Getter[lifecycle.Lifecycle]
 	delayQueue                            queue.WeightDelayingQueue[resourceStageJob[*corev1.Node]]
@@ -138,7 +138,7 @@ func NewNodeController(conf NodeControllerConfig) (*NodeController, error) {
 		backoff:                               defaultBackoff(),
 		lifecycle:                             conf.Lifecycle,
 		playStageParallelism:                  conf.PlayStageParallelism,
-		preprocessChan:                        make(chan *corev1.Node),
+		preprocessChan:                        make(chan objectEvent[*corev1.Node]),
 		recorder:                              conf.Recorder,
 		readOnlyFunc:                          conf.ReadOnlyFunc,
 		enableMetrics:                         conf.EnableMetrics,
@@ -181,7 +181,7 @@ func (c *NodeController) need(node *corev1.Node) bool {
 
 // ManageNode manages a node
 func (c *NodeController) ManageNode(node *corev1.Node) {
-	c.preprocessChan <- node
+	c.preprocessChan <- objectEvent[*corev1.Node]{obj: node}
 }
 
 // watchResources watch resources and send to preprocessChan
@@ -206,7 +206,7 @@ loop:
 							"node", node.Name,
 						)
 					} else {
-						c.preprocessChan <- node
+						c.preprocessChan <- objectEvent[*corev1.Node]{obj: node}
 					}
 
 					if c.onNodeManagedFunc != nil && event.Type != informer.Modified {
@@ -218,11 +218,10 @@ loop:
 				if _, has := c.nodesSets.Load(node.Name); has {
 					c.deleteNodeInfo(node)
 
-					// Cancel delay job
-					key := node.Name
-					resourceJob, ok := c.delayQueueMapping.LoadAndDelete(key)
-					if ok {
-						c.delayQueue.Cancel(resourceJob)
+					// Cancel the delay job after the events of the Node that came before this one
+					select {
+					case c.preprocessChan <- objectEvent[*corev1.Node]{obj: node, deleted: true}:
+					case <-ctx.Done():
 					}
 				}
 
@@ -261,7 +260,12 @@ func (c *NodeController) preprocessWorker(ctx context.Context) {
 		case <-ctx.Done():
 			logger.Debug("Stop preprocess worker")
 			return
-		case node := <-c.preprocessChan:
+		case ev := <-c.preprocessChan:
+			if ev.deleted {
+				c.cancelJob(ev.obj.Name)
+				continue
+			}
+			node := ev.obj
 			err := c.preprocess(ctx, node)
 			if err != nil {
 				logger.Error("Failed to preprocess node",
@@ -445,7 +449,7 @@ func (c *NodeController) playStage(ctx context.Context, node *corev1.Node, stage
 		logger.Debug("Re-push to preprocessChan",
 			"reason", "immediateNextStage is true",
 		)
-		c.preprocessChan <- result
+		c.preprocessChan <- objectEvent[*corev1.Node]{obj: result}
 	}
 	return -1, nil
 }
@@ -610,4 +614,10 @@ func (c *NodeController) addStageJob(ctx context.Context, job resourceStageJob[*
 		}
 	}
 	c.delayQueue.AddWeightAfter(job, weight, delay)
+}
+
+func (c *NodeController) cancelJob(key string) {
+	if resourceJob, ok := c.delayQueueMapping.LoadAndDelete(key); ok {
+		c.delayQueue.Cancel(resourceJob)
+	}
 }
