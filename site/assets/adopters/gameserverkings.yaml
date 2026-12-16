@@ -1,0 +1,7 @@
+name: GameServerKings
+description: GameServerKings uses KWOK to test Kubernetes workloads.
+contacts:
+- cosmicrene
+links:
+- name: Website
+  url: https://www.gameserverkings.com/
