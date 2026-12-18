@@ -49,13 +49,14 @@ func (c *Cluster) addKwokController(ctx context.Context, env *env) (err error) {
 		otlpGrpcAddress = utilsnet.LocalAddress + ":" + format.String(conf.JaegerOtlpGrpcPort)
 	}
 
+	// This port has no authentication. Listen on loopback.
 	kwokControllerComponent := components.BuildKwokControllerComponent(components.BuildKwokControllerComponentConfig{
 		Runtime:                  conf.Runtime,
 		ProjectName:              c.Name(),
 		Workdir:                  env.workdir,
 		Binary:                   kwokControllerPath,
 		Version:                  kwokControllerVersion,
-		BindAddress:              conf.BindAddress,
+		BindAddress:              utilsnet.LocalAddress,
 		Port:                     conf.KwokControllerPort,
 		ConfigPath:               env.kwokConfigPath,
 		KubeconfigPath:           env.inClusterKubeconfigPath,

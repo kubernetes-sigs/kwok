@@ -274,7 +274,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-ip= \
   --node-name=localhost \
   --node-port=32763 \
-  --server-address=0.0.0.0:32763 \
+  --server-address=127.0.0.1:32763 \
   --node-lease-duration-seconds=200 \
   --tracing-endpoint=127.0.0.1:32762 \
   --tracing-sampling-rate-per-million=1000000 \

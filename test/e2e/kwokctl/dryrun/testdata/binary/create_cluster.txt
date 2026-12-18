@@ -111,7 +111,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-ip= \
   --node-name=localhost \
   --node-port=32763 \
-  --server-address=0.0.0.0:32763 \
+  --server-address=127.0.0.1:32763 \
   --node-lease-duration-seconds=200 \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/kwok-controller.log \
   2>&1 \
