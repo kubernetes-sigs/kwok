@@ -16,3 +16,4 @@ charts:
 - charts/stage-fast
 - charts/metrics-usage
 - charts/exec-local
+- charts/port-forward-local
