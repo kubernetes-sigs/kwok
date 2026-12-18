@@ -39,8 +39,15 @@ type TypedClientImpersonator interface {
 }
 
 func (g *clientset) ImpersonateDynamic(impersonateConfig rest.ImpersonationConfig) (dynamic.Interface, error) {
-	g.impersonationMut.Lock()
-	defer g.impersonationMut.Unlock()
+	g.impersonationDynamicMut.RLock()
+	cli, ok := g.impersonationDynamicCache[impersonateConfig.UserName]
+	g.impersonationDynamicMut.RUnlock()
+	if ok {
+		return cli, nil
+	}
+
+	g.impersonationDynamicMut.Lock()
+	defer g.impersonationDynamicMut.Unlock()
 
 	if cli, ok := g.impersonationDynamicCache[impersonateConfig.UserName]; ok {
 		return cli, nil
@@ -53,7 +60,7 @@ func (g *clientset) ImpersonateDynamic(impersonateConfig rest.ImpersonationConfi
 
 	newRestConfig := rest.CopyConfig(restConfig)
 	newRestConfig.Impersonate = impersonateConfig
-	cli, err := dynamic.NewForConfig(newRestConfig)
+	cli, err = dynamic.NewForConfig(newRestConfig)
 	if err != nil {
 		return nil, fmt.Errorf("could not get Kubernetes dynamicClient: %w", err)
 	}
@@ -63,8 +70,15 @@ func (g *clientset) ImpersonateDynamic(impersonateConfig rest.ImpersonationConfi
 }
 
 func (g *clientset) ImpersonateTyped(impersonateConfig rest.ImpersonationConfig) (kubernetes.Interface, error) {
-	g.impersonationMut.Lock()
-	defer g.impersonationMut.Unlock()
+	g.impersonationTypedMut.RLock()
+	cli, ok := g.impersonationTypedCache[impersonateConfig.UserName]
+	g.impersonationTypedMut.RUnlock()
+	if ok {
+		return cli, nil
+	}
+
+	g.impersonationTypedMut.Lock()
+	defer g.impersonationTypedMut.Unlock()
 
 	if cli, ok := g.impersonationTypedCache[impersonateConfig.UserName]; ok {
 		return cli, nil
@@ -77,7 +91,7 @@ func (g *clientset) ImpersonateTyped(impersonateConfig rest.ImpersonationConfig)
 
 	newRestConfig := rest.CopyConfig(restConfig)
 	newRestConfig.Impersonate = impersonateConfig
-	cli, err := kubernetes.NewForConfig(newRestConfig)
+	cli, err = kubernetes.NewForConfig(newRestConfig)
 	if err != nil {
 		return nil, fmt.Errorf("could not get Kubernetes typedClient: %w", err)
 	}

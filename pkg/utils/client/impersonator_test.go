@@ -26,36 +26,52 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-func TestImpersonateFromManyGoroutines(t *testing.T) {
-	c := &clientset{
-		restConfig:                &rest.Config{},
-		impersonationDynamicCache: map[string]dynamic.Interface{},
-		impersonationTypedCache:   map[string]kubernetes.Interface{},
-	}
-
-	typedClients := make([]kubernetes.Interface, 16)
-	dynamicClients := make([]dynamic.Interface, 16)
+// callTogether runs fn in 16 goroutines that all start at the same time.
+func callTogether(fn func(i int)) {
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range 16 {
 		wg.Go(func() {
-			conf := rest.ImpersonationConfig{UserName: fmt.Sprintf("user-%d", i%4)}
+			<-start
+			fn(i)
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestImpersonateFromManyGoroutines(t *testing.T) {
+	// Every round starts with empty caches, and each cache is called by all goroutines at once, so that several of them
+	// miss the cache at the same time.
+	for round := range 50 {
+		c := &clientset{
+			restConfig:                &rest.Config{},
+			impersonationDynamicCache: map[string]dynamic.Interface{},
+			impersonationTypedCache:   map[string]kubernetes.Interface{},
+		}
+
+		typedClients := make([]kubernetes.Interface, 16)
+		callTogether(func(i int) {
 			var err error
-			if typedClients[i], err = c.ImpersonateTyped(conf); err != nil {
-				t.Error(err)
-			}
-			if dynamicClients[i], err = c.ImpersonateDynamic(conf); err != nil {
+			if typedClients[i], err = c.ImpersonateTyped(rest.ImpersonationConfig{UserName: fmt.Sprintf("user-%d", i%4)}); err != nil {
 				t.Error(err)
 			}
 		})
-	}
-	wg.Wait()
+		dynamicClients := make([]dynamic.Interface, 16)
+		callTogether(func(i int) {
+			var err error
+			if dynamicClients[i], err = c.ImpersonateDynamic(rest.ImpersonationConfig{UserName: fmt.Sprintf("user-%d", i%4)}); err != nil {
+				t.Error(err)
+			}
+		})
 
-	for i := range 16 {
-		if typedClients[i] != typedClients[i%4] || dynamicClients[i] != dynamicClients[i%4] {
-			t.Errorf("call %d did not get the cached clients of user-%d", i, i%4)
+		for i := range 16 {
+			if typedClients[i] != typedClients[i%4] || dynamicClients[i] != dynamicClients[i%4] {
+				t.Fatalf("round %d: call %d did not get the cached clients of user-%d", round, i, i%4)
+			}
 		}
-	}
-	if typed, dyn := len(c.impersonationTypedCache), len(c.impersonationDynamicCache); typed != 4 || dyn != 4 {
-		t.Errorf("cached %d typed and %d dynamic clients, want 4 and 4", typed, dyn)
+		if typed, dyn := len(c.impersonationTypedCache), len(c.impersonationDynamicCache); typed != 4 || dyn != 4 {
+			t.Fatalf("round %d: cached %d typed and %d dynamic clients, want 4 and 4", round, typed, dyn)
+		}
 	}
 }

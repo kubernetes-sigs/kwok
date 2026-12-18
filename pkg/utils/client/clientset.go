@@ -55,8 +55,9 @@ type clientset struct {
 	clientConfig    clientcmd.ClientConfig
 	dynamicClient   dynamic.Interface
 
-	impersonationMut          sync.Mutex
+	impersonationDynamicMut   sync.RWMutex
 	impersonationDynamicCache map[string]dynamic.Interface
+	impersonationTypedMut     sync.RWMutex
 	impersonationTypedCache   map[string]kubernetes.Interface
 
 	opts []Option
