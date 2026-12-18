@@ -81,6 +81,7 @@ spec:
       {{ `{{ with $podIPs }}` }}
       podIP: {{ `{{ index . 0 | Quote }}` }}
       podIPs:
+      - $patch: replace
       {{ `{{ range . }}` }}
       - ip: {{ `{{ . | Quote }}` }}
       {{ `{{ end }}` }}
