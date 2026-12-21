@@ -69,7 +69,7 @@ type PodController struct {
 	renderer                              gotpl.Renderer
 	podsSets                              utilsmaps.SyncMap[log.ObjectRef, *PodInfo]
 	podsOnNode                            utilsmaps.SyncMap[string, *utilsmaps.SyncMap[log.ObjectRef, *PodInfo]]
-	preprocessChan                        chan objectEvent[*corev1.Pod]
+	preprocessChan                        chan informer.Event[*corev1.Pod]
 	playStageParallelism                  uint
 	lifecycle                             resources.Getter[lifecycle.Lifecycle]
 	delayQueue                            queue.WeightDelayingQueue[resourceStageJob[*corev1.Pod]]
@@ -142,7 +142,7 @@ func NewPodController(conf PodControllerConfig) (*PodController, error) {
 		backoff:                               defaultBackoff(),
 		lifecycle:                             conf.Lifecycle,
 		playStageParallelism:                  conf.PlayStageParallelism,
-		preprocessChan:                        make(chan objectEvent[*corev1.Pod]),
+		preprocessChan:                        make(chan informer.Event[*corev1.Pod]),
 		recorder:                              conf.Recorder,
 		readOnlyFunc:                          conf.ReadOnlyFunc,
 		enableMetrics:                         conf.EnableMetrics,
@@ -195,12 +195,12 @@ func (c *PodController) preprocessWorker(ctx context.Context) {
 		case <-ctx.Done():
 			logger.Debug("Stop preprocess worker")
 			return
-		case ev := <-c.preprocessChan:
-			if ev.deleted {
-				c.cancelJob(log.KObj(ev.obj).String())
+		case event := <-c.preprocessChan:
+			pod := event.Object
+			if event.Type == informer.Deleted {
+				c.cancelJob(log.KObj(pod).String())
 				continue
 			}
-			pod := ev.obj
 			err := c.preprocess(ctx, pod)
 			if err != nil {
 				logger.Error("Failed to preprocess node",
@@ -388,7 +388,7 @@ func (c *PodController) playStage(ctx context.Context, pod *corev1.Pod, stage *l
 		logger.Debug("Re-push to preprocessChan",
 			"reason", "immediateNextStage is true",
 		)
-		c.preprocessChan <- objectEvent[*corev1.Pod]{obj: result}
+		c.preprocessChan <- informer.Event[*corev1.Pod]{Type: informer.Modified, Object: result}
 	}
 	return -1, nil
 }
@@ -510,7 +510,7 @@ loop:
 							"node", pod.Spec.NodeName,
 						)
 					} else {
-						c.preprocessChan <- objectEvent[*corev1.Pod]{obj: pod.DeepCopy()}
+						c.preprocessChan <- informer.Event[*corev1.Pod]{Type: event.Type, Object: pod.DeepCopy()}
 					}
 				} else {
 					logger.Debug("Skip pod",
@@ -540,7 +540,7 @@ loop:
 
 					// Cancel the delay job after the events of the Pod that came before this one
 					select {
-					case c.preprocessChan <- objectEvent[*corev1.Pod]{obj: pod, deleted: true}:
+					case c.preprocessChan <- event:
 					case <-ctx.Done():
 					}
 				}

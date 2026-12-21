@@ -297,10 +297,3 @@ func checkNeedMergePatch(obj any, patchData []byte) (bool, error) {
 
 	return true, nil
 }
-
-// objectEvent is what a preprocess worker handles, in the order in which the events came: an object to match against the
-// Stages, or the deletion of an object.
-type objectEvent[T any] struct {
-	obj     T
-	deleted bool
-}
