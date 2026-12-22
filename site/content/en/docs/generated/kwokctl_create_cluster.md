@@ -9,6 +9,7 @@ kwokctl create cluster [flags]
 ### Options
 
 ```
+      --bind-address string                     Address to bind to (default "127.0.0.1")
       --components strings                      Default of components (default [etcd,kube-apiserver,kube-controller-manager,kube-scheduler,kwok-controller])
       --controller-port uint32                  Port of kwok-controller given to the host
       --disable strings                         Disable list of components
