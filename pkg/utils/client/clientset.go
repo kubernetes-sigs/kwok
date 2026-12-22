@@ -18,6 +18,7 @@ package client
 
 import (
 	"fmt"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured/unstructuredscheme"
@@ -54,7 +55,9 @@ type clientset struct {
 	clientConfig    clientcmd.ClientConfig
 	dynamicClient   dynamic.Interface
 
+	impersonationDynamicMut   sync.RWMutex
 	impersonationDynamicCache map[string]dynamic.Interface
+	impersonationTypedMut     sync.RWMutex
 	impersonationTypedCache   map[string]kubernetes.Interface
 
 	opts []Option
