@@ -58,7 +58,7 @@ type StageController struct {
 	disregardStatusWithAnnotationSelector labels.Selector
 	disregardStatusWithLabelSelector      labels.Selector
 	renderer                              gotpl.Renderer
-	preprocessChan                        chan *unstructured.Unstructured
+	preprocessChan                        chan informer.Event[*unstructured.Unstructured]
 	playStageParallelism                  uint
 	lifecycle                             resources.Getter[lifecycle.Lifecycle]
 	delayQueue                            queue.WeightDelayingQueue[resourceStageJob[*unstructured.Unstructured]]
@@ -116,7 +116,7 @@ func NewStageController(conf StageControllerConfig) (*StageController, error) {
 		backoff:                               defaultBackoff(),
 		lifecycle:                             conf.Lifecycle,
 		playStageParallelism:                  conf.PlayStageParallelism,
-		preprocessChan:                        make(chan *unstructured.Unstructured),
+		preprocessChan:                        make(chan informer.Event[*unstructured.Unstructured]),
 		recorder:                              conf.Recorder,
 	}
 
@@ -164,7 +164,12 @@ func (c *StageController) preprocessWorker(ctx context.Context) {
 		case <-ctx.Done():
 			logger.Debug("Stop preprocess worker")
 			return
-		case resource := <-c.preprocessChan:
+		case event := <-c.preprocessChan:
+			resource := event.Object
+			if event.Type == informer.Deleted {
+				c.cancelJob(log.KObj(resource).String())
+				continue
+			}
 			err := c.preprocess(ctx, resource)
 			if err != nil {
 				logger.Error("Failed to preprocess resource",
@@ -351,7 +356,7 @@ func (c *StageController) playStage(ctx context.Context, resource *unstructured.
 		logger.Debug("Re-push to preprocessChan",
 			"reason", "immediateNextStage is true",
 		)
-		c.preprocessChan <- result
+		c.preprocessChan <- informer.Event[*unstructured.Unstructured]{Type: informer.Modified, Object: result}
 	}
 	return -1, nil
 }
@@ -468,7 +473,7 @@ loop:
 			case informer.Added, informer.Modified, informer.Sync:
 				resource := event.Object
 				if c.need(resource) {
-					c.preprocessChan <- resource.DeepCopy()
+					c.preprocessChan <- informer.Event[*unstructured.Unstructured]{Type: event.Type, Object: resource.DeepCopy()}
 				} else {
 					logger.Debug("Skip resource",
 						"reason", "not managed",
@@ -480,11 +485,10 @@ loop:
 			case informer.Deleted:
 				resource := event.Object
 				if c.need(resource) {
-					// Cancel delay job
-					key := log.KObj(resource).String()
-					resourceJob, ok := c.delayQueueMapping.LoadAndDelete(key)
-					if ok {
-						c.delayQueue.Cancel(resourceJob)
+					// Cancel the delay job after the events of the resource that came before this one
+					select {
+					case c.preprocessChan <- event:
+					case <-ctx.Done():
 					}
 				}
 			}
@@ -507,4 +511,10 @@ func (c *StageController) addStageJob(ctx context.Context, job resourceStageJob[
 		}
 	}
 	c.delayQueue.AddWeightAfter(job, weight, delay)
+}
+
+func (c *StageController) cancelJob(key string) {
+	if resourceJob, ok := c.delayQueueMapping.LoadAndDelete(key); ok {
+		c.delayQueue.Cancel(resourceJob)
+	}
 }
