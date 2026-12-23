@@ -28,7 +28,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
@@ -160,6 +162,22 @@ func TestNodeControllerDelayedOlderAfterWrite(t *testing.T) {
 				nodes := testNodes(t, clocktesting.NewFakeClock(time.Now()), cs, lc, nil)
 				events := make(chan informer.Event[*corev1.Node])
 				if err := nodes.Start(t.Context(), events); err != nil {
+					t.Fatal(err)
+				}
+				return events
+			})
+		})
+	}
+}
+
+func TestStageControllerDelayedOlderAfterWrite(t *testing.T) {
+	for _, tc := range delayedOlderCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			delayedOlderAfterWrite(t, tc, &client.Fake, "configmaps", "ConfigMap", configMapObj, func(lc resources.Getter[lifecycle.Lifecycle]) chan<- informer.Event[*unstructured.Unstructured] {
+				stages := testStages(t, clocktesting.NewFakeClock(time.Now()), client, lc, nil)
+				events := make(chan informer.Event[*unstructured.Unstructured])
+				if err := stages.Start(t.Context(), events); err != nil {
 					t.Fatal(err)
 				}
 				return events
@@ -466,6 +484,22 @@ func testNodes(t *testing.T, fc *clocktesting.FakeClock, cs *fake.Clientset, lc 
 	return nodes
 }
 
+func testStages(t *testing.T, fc *clocktesting.FakeClock, client *dynamicfake.FakeDynamicClient, lc resources.Getter[lifecycle.Lifecycle], rec record.EventRecorder) *StageController {
+	t.Helper()
+	stages, err := NewStageController(StageControllerConfig{
+		Clock:                fc,
+		DynamicClient:        client,
+		GVR:                  corev1.SchemeGroupVersion.WithResource("configmaps"),
+		Lifecycle:            lc,
+		Recorder:             rec,
+		PlayStageParallelism: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stages
+}
+
 func (tc stageJobCase) lifecycle(t *testing.T, kind string) resources.Getter[lifecycle.Lifecycle] {
 	if tc.noWrite {
 		return stageLifecycle(t, seenStage, kind)
@@ -585,4 +619,31 @@ func TestNodeControllerStageMatchesItsResult(t *testing.T) {
 	obj := nodeObj("p", "1")
 	nodes := testNodes(t, clocktesting.NewFakeClock(time.Now()), fake.NewClientset(obj), stageLifecycle(t, chainStage, "Node"), nil)
 	playChain(t, nodes, nodes.jobs, nodes.preprocessChan, obj, "p")
+}
+
+func TestStageControllerEventWhileStageInFlight(t *testing.T) {
+	for _, tc := range stageJobCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			fc := clocktesting.NewFakeClock(time.Now())
+			g := newGate(t)
+			g.result = func(name string) runtime.Object { return configMapObj(name, "4") }
+			g.patches(&client.Fake, "configmaps")
+			stages := testStages(t, fc, client, tc.lifecycle(t, "ConfigMap"), gateRecorder{g})
+			events := make(chan informer.Event[*unstructured.Unstructured])
+			if err := stages.Start(t.Context(), events); err != nil {
+				t.Fatal(err)
+			}
+			stageJobRace[*unstructured.Unstructured]{
+				clock: fc, events: events, hasJob: stages.jobs.has, gate: g,
+				newObj: configMapObj, key: func(name string) string { return "default/" + name },
+			}.run(t, tc)
+		})
+	}
+}
+
+func TestStageControllerStageMatchesItsResult(t *testing.T) {
+	obj := configMapObj("p", "1")
+	stages := testStages(t, clocktesting.NewFakeClock(time.Now()), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), obj), stageLifecycle(t, chainStage, "ConfigMap"), nil)
+	playChain(t, stages, stages.jobs, stages.preprocessChan, obj, "default/p")
 }

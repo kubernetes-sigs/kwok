@@ -231,7 +231,7 @@ func TestStageControllerUpdateThenDelete(t *testing.T) {
 	updateThenDelete[*unstructured.Unstructured]{
 		clock:   fc,
 		events:  events,
-		hasJob:  func(key string) bool { _, ok := stages.delayQueueMapping.Load(key); return ok },
+		hasJob:  stages.jobs.has,
 		deleted: recordDeletes(&client.Fake, "configmaps"),
 		newObj: func(name, delay string) *unstructured.Unstructured {
 			return &unstructured.Unstructured{Object: map[string]any{

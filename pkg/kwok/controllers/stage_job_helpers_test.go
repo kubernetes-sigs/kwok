@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"sigs.k8s.io/kwok/pkg/apis/internalversion"
 	"sigs.k8s.io/kwok/pkg/config"
@@ -119,4 +120,12 @@ func podObj(name, resourceVersion string) *corev1.Pod {
 
 func nodeObj(name, resourceVersion string) *corev1.Node {
 	return &corev1.Node{Name: name, ResourceVersion: resourceVersion}
+}
+
+func configMapObj(name, resourceVersion string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": name, "namespace": "default", "resourceVersion": resourceVersion},
+	}}
 }
