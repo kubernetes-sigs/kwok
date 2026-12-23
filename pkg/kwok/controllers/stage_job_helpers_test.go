@@ -116,3 +116,7 @@ func stageLifecycle(t *testing.T, tmpl, kind string) resources.Getter[lifecycle.
 func podObj(name, resourceVersion string) *corev1.Pod {
 	return &corev1.Pod{Name: name, Namespace: "default", ResourceVersion: resourceVersion, Spec: corev1.PodSpec{NodeName: "n"}}
 }
+
+func nodeObj(name, resourceVersion string) *corev1.Node {
+	return &corev1.Node{Name: name, ResourceVersion: resourceVersion}
+}

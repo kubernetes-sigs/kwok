@@ -39,110 +39,131 @@ import (
 	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
 )
 
-// TestPodControllerDelayedOlderAfterWrite plays a Stage from version 1 while another writer makes version 2. The patch returns
-// version 3 and the job ends, and only then does the watch deliver version 2. The fake client has no watch, so the events are
-// sent by the test, and a marker Pod, played by the only worker, shows that the jobs before it have ended.
-func TestPodControllerDelayedOlderAfterWrite(t *testing.T) {
-	tests := []struct {
-		name         string
-		stage        string
-		firstPlay    bool
-		eventVersion string
-		want         int32
-	}{
-		{"old_after_success", markStage, true, "2", 1},
-		{"own_echo_after_success", tickStage, true, "3", 2},
-		{"no_previous_write", markStage, false, "2", 1},
+type delayedOlderCase struct {
+	name         string
+	stage        string
+	firstPlay    bool
+	eventVersion string
+	want         int32
+}
+
+var delayedOlderCases = []delayedOlderCase{
+	{"old_after_success", markStage, true, "2", 1},
+	{"own_echo_after_success", tickStage, true, "3", 2},
+	{"no_previous_write", markStage, false, "2", 1},
+}
+
+// delayedOlderAfterWrite plays a Stage from version 1 while another writer makes version 2. The patch returns version 3 and the
+// job ends, and only then does the watch deliver version 2. The fake client has no watch, so the events are sent by the test,
+// and a marker object, played by the only worker, shows that the jobs before it have ended. start builds a controller that
+// plays the given lifecycle and returns the channel of its events.
+func delayedOlderAfterWrite[T interface {
+	runtime.Object
+	metav1.Object
+}](t *testing.T, tc delayedOlderCase, f *k8stesting.Fake, resource, kind string, newObj func(name, resourceVersion string) T, start func(lc resources.Getter[lifecycle.Lifecycle]) chan<- informer.Event[T]) {
+	t.Helper()
+	var patches atomic.Int32
+	patchStarted, patchRelease := make(chan struct{}), make(chan struct{})
+	releasePatch := sync.OnceFunc(func() { close(patchRelease) })
+	t.Cleanup(releasePatch)
+	markers := make(chan string, 2)
+	f.PrependReactor("patch", resource, func(a k8stesting.Action) (bool, runtime.Object, error) {
+		name := a.(k8stesting.PatchAction).GetName()
+		if name == "p" {
+			if n := patches.Add(1); tc.firstPlay && n == 1 {
+				close(patchStarted)
+				<-patchRelease
+			}
+		} else {
+			markers <- name
+		}
+		result := newObj(name, "3")
+		result.SetAnnotations(map[string]string{"done": "1"})
+		if tc.stage == tickStage {
+			result.SetAnnotations(map[string]string{"tick": "1"})
+		}
+		return true, result, nil
+	})
+	events := start(stageLifecycle(t, tc.stage, kind))
+
+	send := func(typ informer.EventType, obj T) {
+		t.Helper()
+		select {
+		case events <- informer.Event[T]{Type: typ, Object: obj}:
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	barrier := func(name string) {
+		t.Helper()
+		send(informer.Added, newObj(name, "1"))
+		select {
+		case got := <-markers:
+			if got != name {
+				t.Fatalf("marker = %s, want %s", got, name)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for marker %s", name)
+		}
+	}
+
+	eventType := informer.Added
+	if tc.firstPlay {
+		send(informer.Added, newObj("p", "1"))
+		select {
+		case <-patchStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the first patch did not start")
+		}
+		releasePatch()
+		barrier("m1")
+		if got := patches.Load(); got != 1 {
+			t.Fatalf("patches before the late event = %d, want 1", got)
+		}
+		eventType = informer.Modified
+	}
+
+	late := newObj("p", tc.eventVersion)
+	if tc.eventVersion == "3" {
+		late.SetAnnotations(map[string]string{"tick": "1"})
+	} else {
+		late.SetLabels(map[string]string{"other-writer": "updated-while-the-patch-was-in-flight"})
+	}
+	send(eventType, late)
+	barrier("m2")
+	if got := patches.Load(); got != tc.want {
+		t.Errorf("patches = %d, want %d", got, tc.want)
+	}
+}
+
+func TestPodControllerDelayedOlderAfterWrite(t *testing.T) {
+	for _, tc := range delayedOlderCases {
+		t.Run(tc.name, func(t *testing.T) {
 			cs := fake.NewClientset()
-			var patches atomic.Int32
-			patchStarted, patchRelease := make(chan struct{}), make(chan struct{})
-			releasePatch := sync.OnceFunc(func() { close(patchRelease) })
-			t.Cleanup(releasePatch)
-			markers := make(chan string, 2)
-			cs.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
-				name := a.(k8stesting.PatchAction).GetName()
-				if name == "p" {
-					if n := patches.Add(1); tt.firstPlay && n == 1 {
-						close(patchStarted)
-						<-patchRelease
-					}
-				} else {
-					markers <- name
+			delayedOlderAfterWrite(t, tc, &cs.Fake, "pods", "Pod", podObj, func(lc resources.Getter[lifecycle.Lifecycle]) chan<- informer.Event[*corev1.Pod] {
+				pods := testPods(t, clocktesting.NewFakeClock(time.Now()), cs, lc, nil)
+				events := make(chan informer.Event[*corev1.Pod])
+				if err := pods.Start(t.Context(), events); err != nil {
+					t.Fatal(err)
 				}
-				result := podObj(name, "3")
-				result.Annotations = map[string]string{"done": "1"}
-				if tt.stage == tickStage {
-					result.Annotations = map[string]string{"tick": "1"}
-				}
-				return true, result, nil
+				return events
 			})
-			c, err := NewPodController(PodControllerConfig{
-				TypedClient:          cs,
-				NodeIP:               "10.0.0.1",
-				CIDR:                 "10.0.0.1/24",
-				Lifecycle:            stageLifecycle(t, tt.stage, "Pod"),
-				NodeGetFunc:          func(string) (*NodeInfo, bool) { return &NodeInfo{}, true },
-				PlayStageParallelism: 1,
+		})
+	}
+}
+
+func TestNodeControllerDelayedOlderAfterWrite(t *testing.T) {
+	for _, tc := range delayedOlderCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset()
+			delayedOlderAfterWrite(t, tc, &cs.Fake, "nodes", "Node", nodeObj, func(lc resources.Getter[lifecycle.Lifecycle]) chan<- informer.Event[*corev1.Node] {
+				nodes := testNodes(t, clocktesting.NewFakeClock(time.Now()), cs, lc, nil)
+				events := make(chan informer.Event[*corev1.Node])
+				if err := nodes.Start(t.Context(), events); err != nil {
+					t.Fatal(err)
+				}
+				return events
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			events := make(chan informer.Event[*corev1.Pod])
-			if err := c.Start(t.Context(), events); err != nil {
-				t.Fatal(err)
-			}
-
-			send := func(typ informer.EventType, pod *corev1.Pod) {
-				t.Helper()
-				select {
-				case events <- informer.Event[*corev1.Pod]{Type: typ, Object: pod}:
-				case <-t.Context().Done():
-					t.Fatal(t.Context().Err())
-				}
-			}
-			barrier := func(name string) {
-				t.Helper()
-				send(informer.Added, podObj(name, "1"))
-				select {
-				case got := <-markers:
-					if got != name {
-						t.Fatalf("marker = %s, want %s", got, name)
-					}
-				case <-time.After(10 * time.Second):
-					t.Fatalf("timed out waiting for marker %s", name)
-				}
-			}
-
-			eventType := informer.Added
-			if tt.firstPlay {
-				send(informer.Added, podObj("p", "1"))
-				select {
-				case <-patchStarted:
-				case <-time.After(10 * time.Second):
-					t.Fatal("the first patch did not start")
-				}
-				releasePatch()
-				barrier("m1")
-				if got := patches.Load(); got != 1 {
-					t.Fatalf("patches before the late event = %d, want 1", got)
-				}
-				eventType = informer.Modified
-			}
-
-			late := podObj("p", tt.eventVersion)
-			if tt.eventVersion == "3" {
-				late.Annotations = map[string]string{"tick": "1"}
-			} else {
-				late.Labels = map[string]string{"other-writer": "updated-while-the-patch-was-in-flight"}
-			}
-			send(eventType, late)
-			barrier("m2")
-			if got := patches.Load(); got != tt.want {
-				t.Errorf("patches = %d, want %d", got, tt.want)
-			}
 		})
 	}
 }
@@ -429,6 +450,22 @@ func testPods(t *testing.T, fc *clocktesting.FakeClock, cs *fake.Clientset, lc r
 	return pods
 }
 
+func testNodes(t *testing.T, fc *clocktesting.FakeClock, cs *fake.Clientset, lc resources.Getter[lifecycle.Lifecycle], rec record.EventRecorder) *NodeController {
+	t.Helper()
+	nodes, err := NewNodeController(NodeControllerConfig{
+		Clock:                fc,
+		TypedClient:          cs,
+		NodeIP:               "10.0.0.1",
+		Lifecycle:            lc,
+		Recorder:             rec,
+		PlayStageParallelism: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return nodes
+}
+
 func (tc stageJobCase) lifecycle(t *testing.T, kind string) resources.Getter[lifecycle.Lifecycle] {
 	if tc.noWrite {
 		return stageLifecycle(t, seenStage, kind)
@@ -521,4 +558,31 @@ func TestPodControllerStageMatchesItsResult(t *testing.T) {
 	obj := podObj("p", "1")
 	pods := testPods(t, clocktesting.NewFakeClock(time.Now()), fake.NewClientset(obj), stageLifecycle(t, chainStage, "Pod"), nil)
 	playChain(t, pods, pods.jobs, pods.preprocessChan, obj, "default/p")
+}
+
+func TestNodeControllerEventWhileStageInFlight(t *testing.T) {
+	for _, tc := range stageJobCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := fake.NewClientset()
+			fc := clocktesting.NewFakeClock(time.Now())
+			g := newGate(t)
+			g.result = func(name string) runtime.Object { return nodeObj(name, "4") }
+			g.patches(&cs.Fake, "nodes")
+			nodes := testNodes(t, fc, cs, tc.lifecycle(t, "Node"), gateRecorder{g})
+			events := make(chan informer.Event[*corev1.Node])
+			if err := nodes.Start(t.Context(), events); err != nil {
+				t.Fatal(err)
+			}
+			stageJobRace[*corev1.Node]{
+				clock: fc, events: events, hasJob: nodes.jobs.has, gate: g,
+				newObj: nodeObj, key: func(name string) string { return name },
+			}.run(t, tc)
+		})
+	}
+}
+
+func TestNodeControllerStageMatchesItsResult(t *testing.T) {
+	obj := nodeObj("p", "1")
+	nodes := testNodes(t, clocktesting.NewFakeClock(time.Now()), fake.NewClientset(obj), stageLifecycle(t, chainStage, "Node"), nil)
+	playChain(t, nodes, nodes.jobs, nodes.preprocessChan, obj, "p")
 }

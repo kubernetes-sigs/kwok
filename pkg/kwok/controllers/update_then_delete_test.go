@@ -196,7 +196,7 @@ func TestNodeControllerUpdateThenDelete(t *testing.T) {
 	updateThenDelete[*corev1.Node]{
 		clock:   fc,
 		events:  events,
-		hasJob:  func(key string) bool { _, ok := nodes.delayQueueMapping.Load(key); return ok },
+		hasJob:  nodes.jobs.has,
 		deleted: recordDeletes(&cs.Fake, "nodes"),
 		newObj: func(name, delay string) *corev1.Node {
 			now := metav1.Now()
