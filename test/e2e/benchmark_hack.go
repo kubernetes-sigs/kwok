@@ -139,13 +139,13 @@ func putCmd(ctx context.Context, kwokctlPath, name string, stdin io.Reader) *exe
 // using the hack command for faster resource creation.
 func CaseBenchmarkWithHack(kwokctlPath, clusterName string) *features.FeatureBuilder {
 	return features.New("Benchmark Hack").
-		Assess("Create nodes", benchStep(countReadyNodes, 5000, stepLimits{20 * time.Second, 100, 20}, func(ctx context.Context) *exec.Cmd {
+		Assess("Create nodes", benchStep(countReadyNodes, 5000, func(ctx context.Context) *exec.Cmd {
 			return putCmd(ctx, kwokctlPath, clusterName, readerNodeYaml(0, 5000))
 		})).
-		Assess("Create pods", benchStep(countRunningPods, 10000, stepLimits{20 * time.Second, 100, 20}, func(ctx context.Context) *exec.Cmd {
+		Assess("Create pods", benchStep(countRunningPods, 10000, func(ctx context.Context) *exec.Cmd {
 			return putCmd(ctx, kwokctlPath, clusterName, readerPodYaml(0, 10000))
 		})).
-		Assess("Delete pods", benchStep(countRunningPods, 0, stepLimits{timeout: 30 * time.Second}, func(ctx context.Context) *exec.Cmd {
+		Assess("Delete pods", benchStep(countRunningPods, 0, func(ctx context.Context) *exec.Cmd {
 			return putCmd(ctx, kwokctlPath, clusterName, readerPodDeleteYaml(0, 10000))
 		}))
 }

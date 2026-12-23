@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"strconv"
 	"testing"
 	"time"
@@ -34,17 +35,15 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
+
+	"sigs.k8s.io/kwok/test/e2e/benchcmp"
 )
 
-const pollInterval = time.Second
-
-// stepLimits are the limits of one step. The step fails after timeout, and when more than gap
-// objects are waiting for more than tolerance polls (no gap check when gap is 0).
-type stepLimits struct {
-	timeout   time.Duration
-	gap       int
-	tolerance int
-}
+const (
+	// stepTimeout only catches a hang. The time of a step is compared with the base revision.
+	stepTimeout  = 5 * time.Minute
+	pollInterval = time.Second
+)
 
 // counter lists a resource and returns how many objects match the step goal and how many exist.
 type counter func(ctx context.Context, r *resources.Resources) (got, total int, err error)
@@ -89,19 +88,19 @@ func countRunningPods(ctx context.Context, r *resources.Resources) (int, int, er
 }
 
 // runStep starts the producer, then polls the cluster until exactly want objects match the goal,
-// and the producer has exited successfully. It logs the time the step took.
-func runStep(ctx context.Context, t *testing.T, cfg *envconf.Config, count counter, want int, limits stepLimits, producer *exec.Cmd) error {
+// and the producer has exited successfully. It returns the time the step took.
+func runStep(ctx context.Context, t *testing.T, cfg *envconf.Config, count counter, want int, producer *exec.Cmd) (time.Duration, error) {
 	restConfig := rest.CopyConfig(cfg.Client().RESTConfig())
 	restConfig.ContentType = runtime.ContentTypeProtobuf
 	restConfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
 	r, err := resources.New(restConfig)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	start := time.Now()
 	if err := producer.Start(); err != nil {
-		return err
+		return 0, err
 	}
 	producerDone := make(chan error, 1)
 	go func() {
@@ -130,31 +129,30 @@ func runStep(ctx context.Context, t *testing.T, cfg *envconf.Config, count count
 		}
 		listErr = nil
 		t.Logf("%d/%d => %d, %v", got, total, want, time.Since(start))
-		if limits.gap != 0 && got != 0 && total-got > limits.gap {
-			if limits.tolerance <= 0 {
-				return false, fmt.Errorf("gap too large, actual: %d, expected: %d", total-got, limits.gap)
-			}
-			t.Logf("gap too large, actual: %d, expected: %d, retrying...", total-got, limits.gap)
-			limits.tolerance--
-		}
 		return producerExited && got == want && total == want, nil
 	})
+	elapsed := time.Since(start)
 	if err != nil {
-		return errors.Join(err, listErr)
+		return elapsed, errors.Join(err, listErr)
 	}
-	t.Logf("took %v", time.Since(start))
-	return nil
+	return elapsed, nil
 }
 
-// benchStep returns an Assess function that runs one benchmark step within its limits.
-func benchStep(count counter, want int, limits stepLimits, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
+// benchStep returns an Assess function that runs one benchmark step.
+func benchStep(count counter, want int, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
 	return func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		ctx0, cancel := context.WithTimeout(ctx, limits.timeout)
+		ctx0, cancel := context.WithTimeout(ctx, stepTimeout)
 		defer cancel()
 
-		if err := runStep(ctx0, t, c, count, want, limits, newProducer(ctx0)); err != nil {
+		elapsed, err := runStep(ctx0, t, c, count, want, newProducer(ctx0))
+		result := benchcmp.Result{Step: path.Base(t.Name()), Seconds: elapsed.Seconds(), OK: err == nil}
+		if recordErr := benchcmp.Append(os.Getenv(benchcmp.ResultFileEnv), result); recordErr != nil {
+			t.Logf("failed to record the result: %v", recordErr)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
+		t.Logf("took %v", elapsed)
 		return ctx
 	}
 }
@@ -173,13 +171,13 @@ func scaleCmd(ctx context.Context, kwokctlPath, name, kind, prefix string, repli
 // CaseBenchmark defines a feature test suite for benchmarking the performance of a KWOK cluster.
 func CaseBenchmark(kwokctlPath, clusterName string) *features.FeatureBuilder {
 	return features.New("Benchmark Hack").
-		Assess("Create nodes", benchStep(countReadyNodes, 5000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
+		Assess("Create nodes", benchStep(countReadyNodes, 5000, func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "node", "fake-node", 5000)
 		})).
-		Assess("Create pods", benchStep(countRunningPods, 10000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
+		Assess("Create pods", benchStep(countRunningPods, 10000, func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 10000, fmt.Sprintf(".nodeName=%q", "fake-node-000000"))
 		})).
-		Assess("Delete pods", benchStep(countRunningPods, 0, stepLimits{timeout: 90 * time.Second}, func(ctx context.Context) *exec.Cmd {
+		Assess("Delete pods", benchStep(countRunningPods, 0, func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 0)
 		}))
 }
