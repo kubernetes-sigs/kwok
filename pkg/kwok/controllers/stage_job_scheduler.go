@@ -150,7 +150,8 @@ func (s *stageJobScheduler[T]) Wrote(lease jobLease, resourceVersion string) {
 }
 
 // Done ends the job of the lease. The pending event goes into the queue, unless our write already covers it, and the retry of
-// the job is then dropped. Otherwise the job is queued again after retryAfter, if it is set.
+// the job is then dropped. A pending event of another Stage does not replace a retry, because the retry has the steps of the
+// job that are not done. Otherwise the job is queued again after retryAfter, if it is set.
 func (s *stageJobScheduler[T]) Done(lease jobLease, retryAfter *time.Duration) {
 	s.mut.Lock()
 	defer s.mut.Unlock()
@@ -165,7 +166,8 @@ func (s *stageJobScheduler[T]) Done(lease jobLease, retryAfter *time.Duration) {
 	pending := st.pending
 	st.pending = nil
 	switch {
-	case pending != nil && !strictlyOlder(pending.job.Resource.GetResourceVersion(), st.written):
+	case pending != nil && !strictlyOlder(pending.job.Resource.GetResourceVersion(), st.written) &&
+		(retryAfter == nil || pending.job.Stage == job.Stage):
 		remaining := pending.due.Sub(s.clock.Now())
 		if remaining < 0 {
 			remaining = 0
@@ -174,6 +176,9 @@ func (s *stageJobScheduler[T]) Done(lease jobLease, retryAfter *time.Duration) {
 	case retryAfter != nil:
 		// a retry continues the steps of the same job, so it is not compared with the written version
 		s.enqueue(st, job, retryJobWeight, *retryAfter)
+	}
+	if st.queued == nil && st.written == "" {
+		delete(s.keys, lease.key)
 	}
 }
 

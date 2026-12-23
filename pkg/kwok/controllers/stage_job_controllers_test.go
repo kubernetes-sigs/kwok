@@ -413,11 +413,15 @@ func (r stageJobRace[T]) run(t *testing.T, tc stageJobCase) {
 	eventually(t, `the Stage of "m1"`, func() bool { return r.gate.done("m1") > 0 })
 	r.barrier(t, "m2")
 
-	if tc.retried {
-		// a retry that was not replaced would play after its backoff
-		r.clock.Step(time.Minute)
-	}
 	r.barrier(t, "m3")
+	if tc.retried {
+		// A retry that was not replaced would play after its backoff. A marker is a fresh job, so it comes out before a due
+		// retry: step the clock, wait for a marker to be played, and then for one more, which comes after the retry.
+		r.clock.Step(time.Minute)
+		r.barrier(t, "m4")
+		r.clock.Step(time.Minute)
+		r.barrier(t, "m5")
+	}
 
 	if got := r.gate.done(target); got != tc.want {
 		t.Errorf("%d patches or events of %s were accepted, want %d", got, target, tc.want)

@@ -26,6 +26,8 @@ import (
 
 	"k8s.io/utils/clock"
 	clocktesting "k8s.io/utils/clock/testing"
+
+	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
 )
 
 type fakeObj struct{ rv string }
@@ -253,6 +255,49 @@ func TestDeleteRecreateWhileRunning(t *testing.T) {
 	s.Offer(newer, 0)
 	if got, _ := mustTake(t, s); got != newer {
 		t.Fatalf("got version %s, want 5: the write of the old lease must not count", got.Resource.rv)
+	}
+}
+
+// A retry continues the steps of a job that wrote in part. When the pending event matches another Stage, playing that Stage would
+// lose those steps, so the retry wins, as it does on main. The pending event of the same Stage replays it, see
+// TestFailedPatchKeepsPending.
+func TestRetryWinsOverPendingEventOfAnotherStage(t *testing.T) {
+	s, fc := newTestScheduler()
+	first := newTestJob("a", "1")
+	first.Stage = &lifecycle.Stage{}
+	s.Offer(first, 0)
+	_, lease := mustTake(t, s)
+
+	other := newTestJob("a", "3")
+	other.Stage = &lifecycle.Stage{}
+	s.Offer(other, 0)
+	s.Wrote(lease, "3")
+
+	backoff := time.Second
+	s.Done(lease, &backoff)
+	mustNotTake(t, s)
+
+	step(t, fc, backoff)
+	if got, _ := mustTake(t, s); got != first {
+		t.Fatalf("got version %s, want the retry of the first job", got.Resource.rv)
+	}
+}
+
+func TestDoneFreesTheStateOfAnObjectThatWasNotWritten(t *testing.T) {
+	s, _ := newTestScheduler()
+	s.Offer(newTestJob("a", "1"), 0)
+	_, lease := mustTake(t, s)
+	s.Done(lease, nil)
+	if got := s.size(); got != 0 {
+		t.Fatalf("size = %d after a job that wrote nothing, want 0", got)
+	}
+
+	s.Offer(newTestJob("b", "1"), 0)
+	_, lease = mustTake(t, s)
+	s.Wrote(lease, "3")
+	s.Done(lease, nil)
+	if got := s.size(); got != 1 {
+		t.Fatalf("size = %d after a job that wrote, want 1: the written version is kept", got)
 	}
 }
 
