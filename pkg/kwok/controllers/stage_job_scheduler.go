@@ -32,7 +32,7 @@ type resourceVersioned interface {
 	GetResourceVersion() string
 }
 
-// jobLease identifies the job that a worker took, so that a job of an object that was cancelled meanwhile changes nothing.
+// jobLease identifies the job that a worker took, so that a job of an object that was canceled meanwhile changes nothing.
 type jobLease struct {
 	key string
 	id  uint64
@@ -168,10 +168,7 @@ func (s *stageJobScheduler[T]) Done(lease jobLease, retryAfter *time.Duration) {
 	switch {
 	case pending != nil && !strictlyOlder(pending.job.Resource.GetResourceVersion(), st.written) &&
 		(retryAfter == nil || pending.job.Stage == job.Stage):
-		remaining := pending.due.Sub(s.clock.Now())
-		if remaining < 0 {
-			remaining = 0
-		}
+		remaining := max(pending.due.Sub(s.clock.Now()), 0)
 		s.enqueue(st, pending.job, freshJobWeight, remaining)
 	case retryAfter != nil:
 		// a retry continues the steps of the same job, so it is not compared with the written version
@@ -193,7 +190,7 @@ func (s *stageJobScheduler[T]) Cancel(key string) {
 	delete(s.keys, key)
 }
 
-// current returns the state of the lease, or nil if the object was cancelled or another job is played now.
+// current returns the state of the lease, or nil if the object was canceled or another job is played now.
 func (s *stageJobScheduler[T]) current(lease jobLease) *keyJobs[T] {
 	st := s.keys[lease.key]
 	if st == nil || st.active == nil || st.active.id != lease.id {

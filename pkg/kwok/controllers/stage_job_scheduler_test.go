@@ -351,7 +351,7 @@ func TestOfferSameOpaqueVersionIsDropped(t *testing.T) {
 	s.Offer(second, 0)
 
 	got := map[string]testJob{}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		job, _ := mustTake(t, s)
 		got[job.Key] = job
 	}
@@ -477,10 +477,8 @@ func TestConcurrentOfferTake(t *testing.T) {
 	defer cancel()
 
 	var workersDone sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		workersDone.Add(1)
-		go func() {
-			defer workersDone.Done()
+	for range workers {
+		workersDone.Go(func() {
 			for {
 				job, lease, ok := s.Take(ctx)
 				if !ok {
@@ -504,19 +502,17 @@ func TestConcurrentOfferTake(t *testing.T) {
 				running[k].Add(-1)
 				s.Done(lease, nil)
 			}
-		}()
+		})
 	}
 
-	for g := 0; g < workers; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < perKey*keys/workers; i++ {
+	for range workers {
+		wg.Go(func() {
+			for i := range perKey * keys / workers {
 				k := i % keys
 				v := versions[k].Add(1)
 				s.Offer(newTestJob(strconv.Itoa(k), strconv.FormatInt(v, 10)), 0)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -524,7 +520,7 @@ func TestConcurrentOfferTake(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		done := true
-		for k := 0; k < keys; k++ {
+		for k := range keys {
 			if played[k].Load() != versions[k].Load() {
 				done = false
 			}
@@ -537,7 +533,7 @@ func TestConcurrentOfferTake(t *testing.T) {
 	cancel()
 	workersDone.Wait()
 
-	for k := 0; k < keys; k++ {
+	for k := range keys {
 		if played[k].Load() != versions[k].Load() {
 			t.Errorf("key %d: highest played version %d, highest offered %d", k, played[k].Load(), versions[k].Load())
 		}
