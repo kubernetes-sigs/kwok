@@ -43,17 +43,22 @@ func newTestScheduler() (*stageJobScheduler[*fakeObj], *clocktesting.FakeClock) 
 	return newStageJobScheduler[*fakeObj](fc), fc
 }
 
-// take returns the next job, or ok=false when no job is ready after a short wait.
-func take(s *stageJobScheduler[*fakeObj]) (testJob, jobLease, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+// takeWithin returns the next job, or ok=false when no job is ready within the time.
+func takeWithin(s *stageJobScheduler[*fakeObj], d time.Duration) (testJob, jobLease, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	return s.Take(ctx)
 }
 
-// mustTake fails the test when no job is ready.
+// take returns the next job, or ok=false when no job is ready after a short wait.
+func take(s *stageJobScheduler[*fakeObj]) (testJob, jobLease, bool) {
+	return takeWithin(s, 200*time.Millisecond)
+}
+
+// mustTake fails the test when no job is ready. It waits long, because a slow machine can delay the queue.
 func mustTake(t *testing.T, s *stageJobScheduler[*fakeObj]) (testJob, jobLease) {
 	t.Helper()
-	job, lease, ok := take(s)
+	job, lease, ok := takeWithin(s, 5*time.Second)
 	if !ok {
 		t.Fatal("no job is ready, want one")
 	}
@@ -284,6 +289,60 @@ func TestEqualEchoPasses(t *testing.T) {
 	if got, _ := mustTake(t, s); got != echo {
 		t.Fatalf("got version %s, want 3", got.Resource.rv)
 	}
+}
+
+// A version that cannot be compared is accepted, except when it is the same string as the one of the queued job: a resync
+// of the same object must not restart the delay of its job.
+func TestOfferSameOpaqueVersionIsDropped(t *testing.T) {
+	s, _ := newTestScheduler()
+	first := newTestJob("a", "abc")
+	s.Offer(first, 0, 0)
+	s.Offer(newTestJob("a", "abc"), 0, 0)
+	s.Offer(newTestJob("b", ""), 0, 0)
+	second := newTestJob("b", "")
+	s.Offer(second, 0, 0)
+
+	got := map[string]testJob{}
+	for i := 0; i < 2; i++ {
+		job, _ := mustTake(t, s)
+		got[job.Key] = job
+	}
+	if got["a"] != first {
+		t.Fatal("the job of a was replaced by an event of the same version")
+	}
+	if got["b"] == second {
+		t.Fatal("the job of b was replaced by an event of the same empty version")
+	}
+	mustNotTake(t, s)
+}
+
+// An event that is not newer than the version that the active job plays says nothing new, so it must not wait and replace the
+// retry of that job.
+func TestOfferNotNewerThanActiveIsDropped(t *testing.T) {
+	s, fc := newTestScheduler()
+	first := newTestJob("a", "5")
+	s.Offer(first, 0, 0)
+	_, lease := mustTake(t, s)
+
+	s.Offer(newTestJob("a", "4"), 0, 0)
+	s.Offer(newTestJob("a", "5"), 0, 0)
+	if s.pendingOf("a") {
+		t.Fatal("an event that is not newer than the active job waits as the pending event")
+	}
+
+	newer := newTestJob("a", "6")
+	s.Offer(newer, 0, 0)
+	if !s.pendingOf("a") {
+		t.Fatal("a newer event does not wait as the pending event")
+	}
+
+	backoff := time.Second
+	s.Done(lease, &backoff)
+	if got, _ := mustTake(t, s); got != newer {
+		t.Fatalf("got version %s, want the newer event", got.Resource.rv)
+	}
+	fc.Step(2 * backoff)
+	mustNotTake(t, s)
 }
 
 func TestSupersededMatchesOffer(t *testing.T) {

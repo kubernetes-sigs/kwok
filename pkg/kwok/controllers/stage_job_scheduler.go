@@ -183,15 +183,6 @@ func (s *stageJobScheduler[T]) Cancel(key string) {
 	delete(s.keys, key)
 }
 
-// has tells whether the object has a queued, an active or a pending job.
-func (s *stageJobScheduler[T]) has(key string) bool {
-	s.mut.Lock()
-	defer s.mut.Unlock()
-
-	st := s.keys[key]
-	return st != nil && (st.queued != nil || st.active != nil || st.pending != nil)
-}
-
 // current returns the state of the lease, or nil if the object was cancelled or another job is played now.
 func (s *stageJobScheduler[T]) current(lease jobLease) *keyJobs[T] {
 	st := s.keys[lease.key]
@@ -212,12 +203,15 @@ func (s *stageJobScheduler[T]) enqueue(st *keyJobs[T], job resourceStageJob[T], 
 }
 
 // superseded tells that an event of this version is dropped: it is strictly older than our last write, or it is not newer
-// than the pending or the queued job. A version that cannot be compared is never dropped.
+// than the active, the pending or the queued job. A version that cannot be compared is dropped only when it is the same string.
 func superseded[T resourceVersioned](st *keyJobs[T], resourceVersion string) bool {
 	if st == nil {
 		return false
 	}
 	if strictlyOlder(resourceVersion, st.written) {
+		return true
+	}
+	if st.active != nil && notNewer(resourceVersion, st.active.job.Resource.GetResourceVersion()) {
 		return true
 	}
 	if st.pending != nil && notNewer(resourceVersion, st.pending.job.Resource.GetResourceVersion()) {
@@ -235,8 +229,11 @@ func strictlyOlder(a, b string) bool {
 	return err == nil && c < 0
 }
 
-// notNewer tells that a is the same as b or older. A pair that cannot be compared is newer.
+// notNewer tells that a is the same as b or older. A pair that cannot be compared is newer, unless it is the same string.
 func notNewer(a, b string) bool {
+	if a == b {
+		return true
+	}
 	c, err := resourceversion.CompareResourceVersion(a, b)
 	return err == nil && c <= 0
 }

@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	clocktesting "k8s.io/utils/clock/testing"
 
+	nodeheartbeatwithlease "sigs.k8s.io/kwok/kustomize/stage/node/heartbeat-with-lease"
 	"sigs.k8s.io/kwok/pkg/config/resources"
 	"sigs.k8s.io/kwok/pkg/utils/informer"
 	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
@@ -551,6 +552,14 @@ spec:
   immediateNextStage: true
 `
 
+// returnNewVersion makes the patches of a resource return the object with a new resource version, as the API server does for a
+// patch that changes the object. The tracker of the fake client keeps the version.
+func returnNewVersion(f *k8stesting.Fake, resource string, result func() runtime.Object) {
+	f.PrependReactor("patch", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, result(), nil
+	})
+}
+
 type playable[T any] interface {
 	preprocess(ctx context.Context, obj T) error
 	playStage(ctx context.Context, lease jobLease, obj T, stage *lifecycle.Stage, stepIndex int) (int, error)
@@ -590,7 +599,9 @@ func playChain[T interface {
 
 func TestPodControllerStageMatchesItsResult(t *testing.T) {
 	obj := podObj("p", "1")
-	pods := testPods(t, clocktesting.NewFakeClock(time.Now()), fake.NewClientset(obj), stageLifecycle(t, chainStage, "Pod"), nil)
+	cs := fake.NewClientset()
+	returnNewVersion(&cs.Fake, "pods", func() runtime.Object { return podObj("p", "2") })
+	pods := testPods(t, clocktesting.NewFakeClock(time.Now()), cs, stageLifecycle(t, chainStage, "Pod"), nil)
 	playChain(t, pods, pods.jobs, pods.preprocessChan, obj, "default/p")
 }
 
@@ -617,7 +628,9 @@ func TestNodeControllerEventWhileStageInFlight(t *testing.T) {
 
 func TestNodeControllerStageMatchesItsResult(t *testing.T) {
 	obj := nodeObj("p", "1")
-	nodes := testNodes(t, clocktesting.NewFakeClock(time.Now()), fake.NewClientset(obj), stageLifecycle(t, chainStage, "Node"), nil)
+	cs := fake.NewClientset()
+	returnNewVersion(&cs.Fake, "nodes", func() runtime.Object { return nodeObj("p", "2") })
+	nodes := testNodes(t, clocktesting.NewFakeClock(time.Now()), cs, stageLifecycle(t, chainStage, "Node"), nil)
 	playChain(t, nodes, nodes.jobs, nodes.preprocessChan, obj, "p")
 }
 
@@ -644,7 +657,9 @@ func TestStageControllerEventWhileStageInFlight(t *testing.T) {
 
 func TestStageControllerStageMatchesItsResult(t *testing.T) {
 	obj := configMapObj("p", "1")
-	stages := testStages(t, clocktesting.NewFakeClock(time.Now()), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), obj), stageLifecycle(t, chainStage, "ConfigMap"), nil)
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	returnNewVersion(&client.Fake, "configmaps", func() runtime.Object { return configMapObj("p", "2") })
+	stages := testStages(t, clocktesting.NewFakeClock(time.Now()), client, stageLifecycle(t, chainStage, "ConfigMap"), nil)
 	playChain(t, stages, stages.jobs, stages.preprocessChan, obj, "default/p")
 }
 
@@ -790,4 +805,33 @@ func TestPodControllerEchoOfPartialWriteStillRunsTheRemainingStep(t *testing.T) 
 	if got := ones.Load(); got != 1 {
 		t.Errorf("step one was sent %d times, want 1: it is done already and must be skipped", got)
 	}
+}
+
+// The node-heartbeat-with-lease Stage that kwok ships matches its own result, with a delay of 10 minutes or more. The event of the
+// write of a heartbeat has the version of that write, and it must schedule the next heartbeat.
+func TestNodeControllerRealHeartbeatStageKeepsBeating(t *testing.T) {
+	fc := clocktesting.NewFakeClock(time.Now())
+	cs := fake.NewClientset()
+	var beats atomic.Int32
+	cs.PrependReactor("patch", "nodes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		beats.Add(1)
+		return true, readyNode(a.(k8stesting.PatchAction).GetName(), "4"), nil
+	})
+	nodes := testNodes(t, fc, cs, parseLifecycle(t, nodeheartbeatwithlease.DefaultNodeHeartbeatWithLease), nil)
+	events := make(chan informer.Event[*corev1.Node])
+	if err := nodes.Start(t.Context(), events); err != nil {
+		t.Fatal(err)
+	}
+
+	events <- informer.Event[*corev1.Node]{Type: informer.Added, Object: readyNode("n", "1")}
+	eventually(t, "the first heartbeat", func() bool {
+		fc.Step(30 * time.Minute)
+		return beats.Load() >= 1
+	})
+
+	events <- informer.Event[*corev1.Node]{Type: informer.Modified, Object: readyNode("n", "4")}
+	eventually(t, "the second heartbeat", func() bool {
+		fc.Step(30 * time.Minute)
+		return beats.Load() >= 2
+	})
 }

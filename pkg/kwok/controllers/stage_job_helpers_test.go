@@ -126,7 +126,13 @@ spec:
 // stageLifecycle parses a Stage template that has a %s for the kind of its resource.
 func stageLifecycle(t *testing.T, tmpl, kind string) resources.Getter[lifecycle.Lifecycle] {
 	t.Helper()
-	stage, err := config.UnmarshalWithType[*internalversion.Stage](fmt.Sprintf(tmpl, kind))
+	return parseLifecycle(t, fmt.Sprintf(tmpl, kind))
+}
+
+// parseLifecycle parses a Stage.
+func parseLifecycle(t *testing.T, text string) resources.Getter[lifecycle.Lifecycle] {
+	t.Helper()
+	stage, err := config.UnmarshalWithType[*internalversion.Stage](text)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,4 +172,21 @@ func (s *stageJobScheduler[T]) pendingOf(key string) bool {
 	defer s.mut.Unlock()
 	st := s.keys[key]
 	return st != nil && st.pending != nil
+}
+
+// has tells whether the object has a queued, an active or a pending job.
+func (s *stageJobScheduler[T]) has(key string) bool {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+
+	st := s.keys[key]
+	return st != nil && (st.queued != nil || st.active != nil || st.pending != nil)
+}
+
+// readyNode is a Node that the heartbeat Stage matches.
+func readyNode(name, resourceVersion string) *corev1.Node {
+	node := nodeObj(name, resourceVersion)
+	node.Status.Phase = corev1.NodeRunning
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	return node
 }
