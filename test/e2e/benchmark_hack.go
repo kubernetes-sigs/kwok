@@ -21,10 +21,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"testing"
 	"time"
 
-	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
@@ -58,16 +56,6 @@ status:
 ---
 `
 
-func scaleCreatePodWithHack(ctx context.Context, t *testing.T, kwokctlPath string, name string, size, gap, tolerance int) error {
-	scaleCmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "kectl", "put", "--path", "-")
-	scaleCmd.Stdin = readerPodYaml(0, size)
-
-	if err := waitResource(ctx, t, kwokctlPath, name, "Pod", "Running", size, gap, tolerance, scaleCmd.Start); err != nil {
-		return fmt.Errorf("failed to wait for resource: %w", err)
-	}
-	return nil
-}
-
 func readerPodDeleteYaml(start, end int) io.Reader {
 	r, w := io.Pipe()
 	go func() {
@@ -97,19 +85,6 @@ spec:
   nodeName: fake-node-000000
 ---
 `
-
-func scaleDeletePodWithHack(ctx context.Context, t *testing.T, kwokctlPath string, name string, size int) error {
-	scaleCmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "kectl", "put", "--path", "-")
-	scaleCmd.Stdin = readerPodDeleteYaml(0, size)
-	err := scaleCmd.Start()
-	if err != nil {
-		return err
-	}
-	if err := waitDeleteResource(ctx, t, kwokctlPath, name, "Pod"); err != nil {
-		return fmt.Errorf("failed to wait for resource: %w", err)
-	}
-	return nil
-}
 
 func readerNodeYaml(start, end int) io.Reader {
 	r, w := io.Pipe()
@@ -153,48 +128,24 @@ status:
 ---
 `
 
-func scaleCreateNodeWithHack(ctx context.Context, t *testing.T, kwokctlPath string, name string, size, gap, tolerance int) error {
-	scaleCmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "kectl", "put", "--path", "-")
-	scaleCmd.Stdin = readerNodeYaml(0, size)
-
-	if err := waitResource(ctx, t, kwokctlPath, name, "Node", "Ready", size, gap, tolerance, scaleCmd.Start); err != nil {
-		return fmt.Errorf("failed to wait for resource: %w", err)
-	}
-	return nil
+// putCmd returns a kectl put command that reads the objects from stdin.
+func putCmd(ctx context.Context, kwokctlPath, name string, stdin io.Reader) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "kectl", "put", "--path", "-")
+	cmd.Stdin = stdin
+	return cmd
 }
 
 // CaseBenchmarkWithHack defines a feature test suite for benchmarking the performance of a KWOK cluster
 // using the hack command for faster resource creation.
 func CaseBenchmarkWithHack(kwokctlPath, clusterName string) *features.FeatureBuilder {
 	return features.New("Benchmark Hack").
-		Assess("Create nodes", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			ctx0, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-
-			err := scaleCreateNodeWithHack(ctx0, t, kwokctlPath, clusterName, 5000, 100, 20)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ctx
-		}).
-		Assess("Create pods", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			ctx0, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-
-			err := scaleCreatePodWithHack(ctx0, t, kwokctlPath, clusterName, 10000, 100, 20)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ctx
-		}).
-		Assess("Delete pods", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			ctx0, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-
-			err := scaleDeletePodWithHack(ctx0, t, kwokctlPath, clusterName, 10000)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ctx
-		})
+		Assess("Create nodes", benchStep(countReadyNodes, 5000, stepLimits{20 * time.Second, 100, 20}, func(ctx context.Context) *exec.Cmd {
+			return putCmd(ctx, kwokctlPath, clusterName, readerNodeYaml(0, 5000))
+		})).
+		Assess("Create pods", benchStep(countRunningPods, 10000, stepLimits{20 * time.Second, 100, 20}, func(ctx context.Context) *exec.Cmd {
+			return putCmd(ctx, kwokctlPath, clusterName, readerPodYaml(0, 10000))
+		})).
+		Assess("Delete pods", benchStep(countRunningPods, 0, stepLimits{timeout: 30 * time.Second}, func(ctx context.Context) *exec.Cmd {
+			return putCmd(ctx, kwokctlPath, clusterName, readerPodDeleteYaml(0, 10000))
+		}))
 }
