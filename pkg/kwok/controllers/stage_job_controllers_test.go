@@ -85,8 +85,10 @@ func delayedOlderAfterWrite[T interface {
 			t.Fatal(t.Context().Err())
 		}
 	}
+	var markers []string
 	barrier := func(name string) {
 		t.Helper()
+		markers = append(markers, name)
 		send(informer.Added, newObj(name, "1"))
 		eventually(t, "the Stage of "+name, func() bool { return g.done(name) > 0 })
 	}
@@ -116,6 +118,11 @@ func delayedOlderAfterWrite[T interface {
 	barrier("m2")
 	if got := g.called("p"); got != tc.want {
 		t.Errorf("patches = %d, want %d", got, tc.want)
+	}
+	for _, name := range markers {
+		if got := g.called(name); got != 1 {
+			t.Errorf("patches of the marker %s = %d, want 1", name, got)
+		}
 	}
 }
 
