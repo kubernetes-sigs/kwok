@@ -44,9 +44,8 @@ type activeJob[T resourceVersioned] struct {
 }
 
 type pendingJob[T resourceVersioned] struct {
-	job    resourceStageJob[T]
-	due    time.Time
-	weight int
+	job resourceStageJob[T]
+	due time.Time
 }
 
 // keyJobs is the state of one object. It follows the kubelet pod workers: active is the job a worker plays,
@@ -57,6 +56,12 @@ type keyJobs[T resourceVersioned] struct {
 	pending *pendingJob[T]
 	written string
 }
+
+// A fresh job has the highest priority (weight 0), so a retry, which has weight 1, never blocks a new job.
+const (
+	freshJobWeight = 0
+	retryJobWeight = 1
+)
 
 // stageJobScheduler decides, for each object, which Stage job is queued, which one is played and which events are dropped.
 // It plays one job per object at a time, keeps only the newest event that waits, and drops an event that is strictly
@@ -86,7 +91,7 @@ func (s *stageJobScheduler[T]) Superseded(key, resourceVersion string) bool {
 }
 
 // Offer queues the job of a new event, or keeps it as the pending event while a job of the same object is played.
-func (s *stageJobScheduler[T]) Offer(job resourceStageJob[T], delay time.Duration, weight int) {
+func (s *stageJobScheduler[T]) Offer(job resourceStageJob[T], delay time.Duration) {
 	s.mut.Lock()
 	defer s.mut.Unlock()
 
@@ -100,10 +105,10 @@ func (s *stageJobScheduler[T]) Offer(job resourceStageJob[T], delay time.Duratio
 	}
 
 	if st.active != nil {
-		st.pending = &pendingJob[T]{job: job, due: s.clock.Now().Add(delay), weight: weight}
+		st.pending = &pendingJob[T]{job: job, due: s.clock.Now().Add(delay)}
 		return
 	}
-	s.enqueue(st, job, weight, delay)
+	s.enqueue(st, job, freshJobWeight, delay)
 }
 
 // Take waits for the next job and marks it as the one played for its object.
@@ -165,10 +170,10 @@ func (s *stageJobScheduler[T]) Done(lease jobLease, retryAfter *time.Duration) {
 		if remaining < 0 {
 			remaining = 0
 		}
-		s.enqueue(st, pending.job, pending.weight, remaining)
+		s.enqueue(st, pending.job, freshJobWeight, remaining)
 	case retryAfter != nil:
 		// a retry continues the steps of the same job, so it is not compared with the written version
-		s.enqueue(st, job, 1, *retryAfter)
+		s.enqueue(st, job, retryJobWeight, *retryAfter)
 	}
 }
 

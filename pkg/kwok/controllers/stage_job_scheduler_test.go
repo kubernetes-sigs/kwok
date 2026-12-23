@@ -88,9 +88,9 @@ func step(t *testing.T, fc *clocktesting.FakeClock, d time.Duration) {
 func TestOfferOlderCannotReplaceNewer(t *testing.T) {
 	s, _ := newTestScheduler()
 	first := newTestJob("a", "5")
-	s.Offer(first, 0, 0)
-	s.Offer(newTestJob("a", "4"), 0, 0)
-	s.Offer(newTestJob("a", "5"), 0, 0)
+	s.Offer(first, 0)
+	s.Offer(newTestJob("a", "4"), 0)
+	s.Offer(newTestJob("a", "5"), 0)
 
 	got, _ := mustTake(t, s)
 	if got != first {
@@ -101,9 +101,9 @@ func TestOfferOlderCannotReplaceNewer(t *testing.T) {
 
 func TestOfferNewerReplacesQueued(t *testing.T) {
 	s, _ := newTestScheduler()
-	s.Offer(newTestJob("a", "4"), 0, 0)
+	s.Offer(newTestJob("a", "4"), 0)
 	newer := newTestJob("a", "5")
-	s.Offer(newer, 0, 0)
+	s.Offer(newer, 0)
 
 	got, _ := mustTake(t, s)
 	if got != newer {
@@ -114,11 +114,11 @@ func TestOfferNewerReplacesQueued(t *testing.T) {
 
 func TestTwoWorkersOneKey(t *testing.T) {
 	s, _ := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
+	s.Offer(newTestJob("a", "1"), 0)
 	_, lease := mustTake(t, s)
 
 	second := newTestJob("a", "2")
-	s.Offer(second, 0, 0)
+	s.Offer(second, 0)
 	mustNotTake(t, s)
 
 	s.Done(lease, nil)
@@ -130,19 +130,19 @@ func TestTwoWorkersOneKey(t *testing.T) {
 
 func TestDelayedOlderAfterWrite(t *testing.T) {
 	s, _ := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
+	s.Offer(newTestJob("a", "1"), 0)
 	_, lease := mustTake(t, s)
 	s.Wrote(lease, "3")
 	s.Done(lease, nil)
 
-	s.Offer(newTestJob("a", "2"), 0, 0)
+	s.Offer(newTestJob("a", "2"), 0)
 	if s.has("a") {
 		t.Fatal("the late event of version 2 is queued, want it dropped")
 	}
 	mustNotTake(t, s)
 
 	echo := newTestJob("a", "3")
-	s.Offer(echo, 0, 0)
+	s.Offer(echo, 0)
 	if got, _ := mustTake(t, s); got != echo {
 		t.Fatalf("got version %s, want the echo of version 3", got.Resource.rv)
 	}
@@ -150,9 +150,9 @@ func TestDelayedOlderAfterWrite(t *testing.T) {
 
 func TestPendingOlderThanWrite(t *testing.T) {
 	s, _ := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
+	s.Offer(newTestJob("a", "1"), 0)
 	_, lease := mustTake(t, s)
-	s.Offer(newTestJob("a", "2"), 0, 0)
+	s.Offer(newTestJob("a", "2"), 0)
 	s.Wrote(lease, "3")
 	s.Done(lease, nil)
 
@@ -164,38 +164,41 @@ func TestPendingOlderThanWrite(t *testing.T) {
 
 func TestPendingGoesIntoQueueOnDone(t *testing.T) {
 	s, fc := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
-	_, lease := mustTake(t, s)
-
+	s.Offer(newTestJob("a", "1"), 0)
+	_, leaseA := mustTake(t, s)
 	pending := newTestJob("a", "2")
-	s.Offer(pending, 10*time.Second, 1)
-	// another key due at the same time (10s) with a higher weight must come out first
-	other := newTestJob("b", "1")
-	s.Offer(other, 10*time.Second, 2)
+	s.Offer(pending, 10*time.Second)
+
+	// the retry of another job that is due at the same time has the lower priority of a retry
+	s.Offer(newTestJob("b", "1"), 0)
+	retried, leaseB := mustTake(t, s)
+	retryAfter := 10 * time.Second
+	s.Done(leaseB, &retryAfter)
 
 	fc.Step(4 * time.Second)
-	s.Done(lease, nil)
+	s.Done(leaseA, nil)
 	mustNotTake(t, s)
 
 	step(t, fc, 5*time.Second)
 	mustNotTake(t, s)
 
+	// the pending event waited 4 seconds, so 6 seconds are left, and it is a fresh job: it comes out before the retry
 	step(t, fc, time.Second)
-	if got, _ := mustTake(t, s); got != other {
-		t.Fatalf("got %s/%s, want the job of key b first (weight 2)", got.Key, got.Resource.rv)
-	}
 	if got, _ := mustTake(t, s); got != pending {
-		t.Fatalf("got %s/%s, want the pending job of key a with the remaining delay of 6s", got.Key, got.Resource.rv)
+		t.Fatalf("got %s/%s, want the pending job of key a first", got.Key, got.Resource.rv)
+	}
+	if got, _ := mustTake(t, s); got != retried {
+		t.Fatalf("got %s/%s, want the retry of key b second", got.Key, got.Resource.rv)
 	}
 }
 
 func TestFailedPatchKeepsPending(t *testing.T) {
 	s, fc := newTestScheduler()
 	first := newTestJob("a", "1")
-	s.Offer(first, 0, 0)
+	s.Offer(first, 0)
 	_, lease := mustTake(t, s)
 	pending := newTestJob("a", "2")
-	s.Offer(pending, 0, 0)
+	s.Offer(pending, 0)
 
 	backoff := time.Second
 	s.Done(lease, &backoff)
@@ -209,9 +212,9 @@ func TestFailedPatchKeepsPending(t *testing.T) {
 func TestRetryAfterPartialWrite(t *testing.T) {
 	s, fc := newTestScheduler()
 	first := newTestJob("a", "1")
-	s.Offer(first, 0, 0)
+	s.Offer(first, 0)
 	_, lease := mustTake(t, s)
-	s.Offer(newTestJob("a", "2"), 0, 0)
+	s.Offer(newTestJob("a", "2"), 0)
 	s.Wrote(lease, "3")
 
 	backoff := time.Second
@@ -227,12 +230,12 @@ func TestRetryAfterPartialWrite(t *testing.T) {
 
 func TestDeleteRecreateWhileRunning(t *testing.T) {
 	s, fc := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
+	s.Offer(newTestJob("a", "1"), 0)
 	_, oldLease := mustTake(t, s)
 
 	s.Cancel("a")
 	recreated := newTestJob("a", "2")
-	s.Offer(recreated, 0, 0)
+	s.Offer(recreated, 0)
 
 	s.Wrote(oldLease, "9")
 	backoff := time.Second
@@ -247,7 +250,7 @@ func TestDeleteRecreateWhileRunning(t *testing.T) {
 
 	s.Done(lease, nil)
 	newer := newTestJob("a", "5")
-	s.Offer(newer, 0, 0)
+	s.Offer(newer, 0)
 	if got, _ := mustTake(t, s); got != newer {
 		t.Fatalf("got version %s, want 5: the write of the old lease must not count", got.Resource.rv)
 	}
@@ -255,21 +258,21 @@ func TestDeleteRecreateWhileRunning(t *testing.T) {
 
 func TestOpaqueVersionPlays(t *testing.T) {
 	s, _ := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
+	s.Offer(newTestJob("a", "1"), 0)
 	_, lease := mustTake(t, s)
 	s.Wrote(lease, "3")
 	s.Done(lease, nil)
 
 	opaque := newTestJob("a", "abc")
-	s.Offer(opaque, 0, 0)
+	s.Offer(opaque, 0)
 	if got, _ := mustTake(t, s); got != opaque {
 		t.Fatalf("got version %s, want abc", got.Resource.rv)
 	}
 
-	s.Offer(newTestJob("b", "1"), 0, 0)
+	s.Offer(newTestJob("b", "1"), 0)
 	_, leaseB := mustTake(t, s)
 	pending := newTestJob("b", "x")
-	s.Offer(pending, 0, 0)
+	s.Offer(pending, 0)
 	s.Wrote(leaseB, "3")
 	s.Done(leaseB, nil)
 	if got, _ := mustTake(t, s); got != pending {
@@ -279,13 +282,13 @@ func TestOpaqueVersionPlays(t *testing.T) {
 
 func TestEqualEchoPasses(t *testing.T) {
 	s, _ := newTestScheduler()
-	s.Offer(newTestJob("a", "1"), 0, 0)
+	s.Offer(newTestJob("a", "1"), 0)
 	_, lease := mustTake(t, s)
 	s.Wrote(lease, "3")
 	s.Done(lease, nil)
 
 	echo := newTestJob("a", "3")
-	s.Offer(echo, 0, 0)
+	s.Offer(echo, 0)
 	if got, _ := mustTake(t, s); got != echo {
 		t.Fatalf("got version %s, want 3", got.Resource.rv)
 	}
@@ -296,11 +299,11 @@ func TestEqualEchoPasses(t *testing.T) {
 func TestOfferSameOpaqueVersionIsDropped(t *testing.T) {
 	s, _ := newTestScheduler()
 	first := newTestJob("a", "abc")
-	s.Offer(first, 0, 0)
-	s.Offer(newTestJob("a", "abc"), 0, 0)
-	s.Offer(newTestJob("b", ""), 0, 0)
+	s.Offer(first, 0)
+	s.Offer(newTestJob("a", "abc"), 0)
+	s.Offer(newTestJob("b", ""), 0)
 	second := newTestJob("b", "")
-	s.Offer(second, 0, 0)
+	s.Offer(second, 0)
 
 	got := map[string]testJob{}
 	for i := 0; i < 2; i++ {
@@ -321,17 +324,17 @@ func TestOfferSameOpaqueVersionIsDropped(t *testing.T) {
 func TestOfferNotNewerThanActiveIsDropped(t *testing.T) {
 	s, fc := newTestScheduler()
 	first := newTestJob("a", "5")
-	s.Offer(first, 0, 0)
+	s.Offer(first, 0)
 	_, lease := mustTake(t, s)
 
-	s.Offer(newTestJob("a", "4"), 0, 0)
-	s.Offer(newTestJob("a", "5"), 0, 0)
+	s.Offer(newTestJob("a", "4"), 0)
+	s.Offer(newTestJob("a", "5"), 0)
 	if s.pendingOf("a") {
 		t.Fatal("an event that is not newer than the active job waits as the pending event")
 	}
 
 	newer := newTestJob("a", "6")
-	s.Offer(newer, 0, 0)
+	s.Offer(newer, 0)
 	if !s.pendingOf("a") {
 		t.Fatal("a newer event does not wait as the pending event")
 	}
@@ -347,20 +350,20 @@ func TestOfferNotNewerThanActiveIsDropped(t *testing.T) {
 
 func TestSupersededMatchesOffer(t *testing.T) {
 	written := func(s *stageJobScheduler[*fakeObj]) func() {
-		s.Offer(newTestJob("a", "1"), 0, 0)
+		s.Offer(newTestJob("a", "1"), 0)
 		_, lease := mustTake(t, s)
 		s.Wrote(lease, "3")
 		s.Done(lease, nil)
 		return func() {}
 	}
 	queued := func(s *stageJobScheduler[*fakeObj]) func() {
-		s.Offer(newTestJob("a", "5"), 0, 0)
+		s.Offer(newTestJob("a", "5"), 0)
 		return func() {}
 	}
 	pending := func(s *stageJobScheduler[*fakeObj]) func() {
-		s.Offer(newTestJob("a", "1"), 0, 0)
+		s.Offer(newTestJob("a", "1"), 0)
 		_, lease := mustTake(t, s)
-		s.Offer(newTestJob("a", "5"), 0, 0)
+		s.Offer(newTestJob("a", "5"), 0)
 		return func() { s.Done(lease, nil) }
 	}
 	tests := []struct {
@@ -388,7 +391,7 @@ func TestSupersededMatchesOffer(t *testing.T) {
 
 			got := s.Superseded("a", tt.rv)
 			offered := newTestJob("a", tt.rv)
-			s.Offer(offered, 0, 0)
+			s.Offer(offered, 0)
 			finish()
 			played := false
 			for {
@@ -466,7 +469,7 @@ func TestConcurrentOfferTake(t *testing.T) {
 			for i := 0; i < perKey*keys/workers; i++ {
 				k := i % keys
 				v := versions[k].Add(1)
-				s.Offer(newTestJob(strconv.Itoa(k), strconv.FormatInt(v, 10)), 0, 0)
+				s.Offer(newTestJob(strconv.Itoa(k), strconv.FormatInt(v, 10)), 0)
 			}
 		}()
 	}

@@ -236,9 +236,7 @@ func (c *StageController) preprocess(ctx context.Context, resource *unstructured
 		StepIndex:  new(uint64),
 	}
 
-	// we add a normal(fresh) stage job with weight 0,
-	// resulting in that it will always be processed with high priority compared to those retry ones
-	c.jobs.Offer(item, delay, 0)
+	c.jobs.Offer(item, delay)
 	return nil
 }
 
