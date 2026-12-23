@@ -257,3 +257,59 @@ func TestController(t *testing.T) {
 		})
 	}
 }
+
+// TestControllerStartWithPods starts the controller when a pod is on a node already.
+// The pod controller reads the node controller while the node stage can still be starting.
+// The race detector reports this if the two are not synchronized.
+func TestControllerStartWithPods(t *testing.T) {
+	nodeInit, err := config.UnmarshalWithType[*internalversion.Stage](nodefast.DefaultNodeInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	podReady, err := config.UnmarshalWithType[*internalversion.Stage](podfast.DefaultPodReady)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 20 {
+		client := fake.NewClientset(
+			&corev1.Node{Name: "node-0"},
+			&corev1.Pod{
+				Name: "pod-0", Namespace: "default",
+				Spec:   corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "app", Image: "nginx"}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			},
+		)
+		ctr, err := NewController(Config{
+			TypedClient:    client,
+			ManageAllNodes: true,
+			LocalStages: map[internalversion.StageResourceRef][]*internalversion.Stage{
+				podRef:  {podReady},
+				nodeRef: {nodeInit},
+			},
+			CIDR:                      "10.0.0.0/24",
+			NodePlayStageParallelism:  1,
+			PodPlayStageParallelism:   1,
+			PodsOnNodeSyncParallelism: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		if err := ctr.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		err = wait.Poll(ctx, func(ctx context.Context) (bool, error) {
+			pod, err := client.CoreV1().Pods("default").Get(ctx, "pod-0", metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			return pod.Status.Phase == corev1.PodRunning, nil
+		}, wait.WithInterval(10*time.Millisecond), wait.WithImmediate())
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
