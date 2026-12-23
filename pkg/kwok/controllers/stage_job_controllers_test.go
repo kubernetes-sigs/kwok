@@ -47,7 +47,7 @@ type delayedOlderCase struct {
 	stage        string
 	firstPlay    bool
 	eventVersion string
-	want         int32
+	want         int
 }
 
 var delayedOlderCases = []delayedOlderCase{
@@ -65,28 +65,16 @@ func delayedOlderAfterWrite[T interface {
 	metav1.Object
 }](t *testing.T, tc delayedOlderCase, f *k8stesting.Fake, resource, kind string, newObj func(name, resourceVersion string) T, start func(lc resources.Getter[lifecycle.Lifecycle]) chan<- informer.Event[T]) {
 	t.Helper()
-	var patches atomic.Int32
-	patchStarted, patchRelease := make(chan struct{}), make(chan struct{})
-	releasePatch := sync.OnceFunc(func() { close(patchRelease) })
-	t.Cleanup(releasePatch)
-	markers := make(chan string, 2)
-	f.PrependReactor("patch", resource, func(a k8stesting.Action) (bool, runtime.Object, error) {
-		name := a.(k8stesting.PatchAction).GetName()
-		if name == "p" {
-			if n := patches.Add(1); tc.firstPlay && n == 1 {
-				close(patchStarted)
-				<-patchRelease
-			}
-		} else {
-			markers <- name
-		}
+	g := newGate(t)
+	g.result = func(name string) runtime.Object {
 		result := newObj(name, "3")
 		result.SetAnnotations(map[string]string{"done": "1"})
 		if tc.stage == tickStage {
 			result.SetAnnotations(map[string]string{"tick": "1"})
 		}
-		return true, result, nil
-	})
+		return result
+	}
+	g.patches(f, resource)
 	events := start(stageLifecycle(t, tc.stage, kind))
 
 	send := func(typ informer.EventType, obj T) {
@@ -100,30 +88,22 @@ func delayedOlderAfterWrite[T interface {
 	barrier := func(name string) {
 		t.Helper()
 		send(informer.Added, newObj(name, "1"))
-		select {
-		case got := <-markers:
-			if got != name {
-				t.Fatalf("marker = %s, want %s", got, name)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("timed out waiting for marker %s", name)
-		}
+		eventually(t, "the Stage of "+name, func() bool { return g.done(name) > 0 })
 	}
 
 	eventType := informer.Added
 	if tc.firstPlay {
 		send(informer.Added, newObj("p", "1"))
-		select {
-		case <-patchStarted:
-		case <-time.After(10 * time.Second):
-			t.Fatal("the first patch did not start")
-		}
-		releasePatch()
+		eventually(t, "the first patch of p", func() bool { return g.called("p") > 0 })
+		g.release <- nil
 		barrier("m1")
-		if got := patches.Load(); got != 1 {
+		if got := g.called("p"); got != 1 {
 			t.Fatalf("patches before the late event = %d, want 1", got)
 		}
 		eventType = informer.Modified
+	} else {
+		// the gate holds the first patch of "p", and there is nothing to wait for
+		g.release <- nil
 	}
 
 	late := newObj("p", tc.eventVersion)
@@ -134,7 +114,7 @@ func delayedOlderAfterWrite[T interface {
 	}
 	send(eventType, late)
 	barrier("m2")
-	if got := patches.Load(); got != tc.want {
+	if got := g.called("p"); got != tc.want {
 		t.Errorf("patches = %d, want %d", got, tc.want)
 	}
 }
@@ -222,18 +202,7 @@ func TestPodControllerNewerNoMatchKeepsOlderJob(t *testing.T) {
 				}
 				return true, delayedPod(p.GetName(), "6", "yes"), nil
 			})
-			c, err := NewPodController(PodControllerConfig{
-				Clock:                fc,
-				TypedClient:          cs,
-				NodeIP:               "10.0.0.1",
-				CIDR:                 "10.0.0.1/24",
-				Lifecycle:            stageLifecycle(t, delayedStage, "Pod"),
-				NodeGetFunc:          func(string) (*NodeInfo, bool) { return &NodeInfo{}, true },
-				PlayStageParallelism: 1,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			c := testPods(t, fc, cs, stageLifecycle(t, delayedStage, "Pod"), nil)
 			events := make(chan informer.Event[*corev1.Pod])
 			if err := c.Start(t.Context(), events); err != nil {
 				t.Fatal(err)
