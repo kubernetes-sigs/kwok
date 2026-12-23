@@ -1,0 +1,118 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controllers
+
+import (
+	"fmt"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+
+	"sigs.k8s.io/kwok/pkg/apis/internalversion"
+	"sigs.k8s.io/kwok/pkg/config"
+	"sigs.k8s.io/kwok/pkg/config/resources"
+	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
+)
+
+// markStage patches an object that has no "done" annotation, tickStage patches every object and so matches its own result,
+// delayedStage patches an object with the label enabled=yes after the delay in its annotation, and seenStage only sends an event.
+const (
+	markStage = `
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata: {name: mark}
+spec:
+  resourceRef: {apiGroup: v1, kind: %s}
+  selector:
+    matchExpressions:
+    - {key: '.metadata.annotations["done"]', operator: DoesNotExist}
+  next:
+    patches:
+    - root: metadata
+      type: merge
+      template: |
+        annotations:
+          done: "{{ .metadata.resourceVersion }}"
+`
+	tickStage = `
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata: {name: tick}
+spec:
+  resourceRef: {apiGroup: v1, kind: %s}
+  selector:
+    matchExpressions:
+    - {key: .metadata.name, operator: Exists}
+  next:
+    patches:
+    - root: metadata
+      type: merge
+      template: |
+        annotations:
+          tick: "{{ .metadata.resourceVersion }}"
+`
+	seenStage = `
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata: {name: seen}
+spec:
+  resourceRef: {apiGroup: v1, kind: %s}
+  selector:
+    matchExpressions:
+    - {key: .metadata.name, operator: Exists}
+  next:
+    event: {type: Normal, reason: Seen, message: seen}
+`
+	delayedStage = `
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata: {name: delayed}
+spec:
+  resourceRef: {apiGroup: v1, kind: %s}
+  selector:
+    matchExpressions:
+    - {key: '.metadata.labels["enabled"]', operator: In, values: ["yes"]}
+  delay:
+    durationMilliseconds: 300
+    durationFrom: {expressionFrom: '.metadata.annotations["delay"]'}
+  next:
+    patches:
+    - root: metadata
+      type: merge
+      template: |
+        annotations:
+          done: "{{ .metadata.resourceVersion }}"
+`
+)
+
+// stageLifecycle parses a Stage template that has a %s for the kind of its resource.
+func stageLifecycle(t *testing.T, tmpl, kind string) resources.Getter[lifecycle.Lifecycle] {
+	t.Helper()
+	stage, err := config.UnmarshalWithType[*internalversion.Stage](fmt.Sprintf(tmpl, kind))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lc, err := lifecycle.NewLifecycle([]*internalversion.Stage{stage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resources.NewStaticGetter(lc)
+}
+
+func podObj(name, resourceVersion string) *corev1.Pod {
+	return &corev1.Pod{Name: name, Namespace: "default", ResourceVersion: resourceVersion, Spec: corev1.PodSpec{NodeName: "n"}}
+}
