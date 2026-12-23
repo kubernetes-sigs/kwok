@@ -61,7 +61,7 @@ func TestPortForwardRecoversAfterFailedTargetDial(t *testing.T) {
 		Cluster: runtime.NewCluster("test", t.TempDir()),
 	}
 
-	cancel, err := c.PortForward(ctx, "test-component", strconv.FormatUint(uint64(targetPort), 10), hostPort)
+	cancel, err := c.PortForward(ctx, "test-component", strconv.FormatUint(uint64(targetPort), 10), hostPort, []string{"localhost"})
 	if err != nil {
 		t.Fatalf("PortForward returned error: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestPortForwardListensOnLoopback(t *testing.T) {
 	c := &Cluster{
 		Cluster: runtime.NewCluster("test", t.TempDir()),
 	}
-	cancel, err := c.PortForward(ctx, "test-component", "1", hostPort)
+	cancel, err := c.PortForward(ctx, "test-component", "1", hostPort, []string{"localhost"})
 	if err != nil {
 		t.Fatalf("PortForward returned error: %v", err)
 	}
@@ -168,13 +168,42 @@ func TestPortForwardListensOnLoopback(t *testing.T) {
 
 	ip := nonLoopbackIPv4()
 	if ip == nil {
-		t.Fatal("no non-loopback IPv4 address to check")
+		t.Skip("no non-loopback IPv4 address")
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", ip, hostPort))
+	if conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, hostPort), time.Second); err == nil {
+		_ = conn.Close()
+		t.Fatalf("port-forward accepted %s", ip)
+	}
+}
+
+func TestPortForwardAddressAllInterfaces(t *testing.T) {
+	ip := nonLoopbackIPv4()
+	if ip == nil {
+		t.Skip("no non-loopback IPv4 address")
+	}
+
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCtx()
+
+	hostPort, err := utilsnet.GetUnusedPort(ctx, sets.NewSets[uint32]())
 	if err != nil {
-		t.Fatalf("port-forward is listening beyond loopback: %v", err)
+		t.Fatalf("failed to allocate host port: %v", err)
 	}
-	_ = ln.Close()
+
+	c := &Cluster{
+		Cluster: runtime.NewCluster("test", t.TempDir()),
+	}
+	cancel, err := c.PortForward(ctx, "test-component", "1", hostPort, []string{utilsnet.PublicAddress})
+	if err != nil {
+		t.Fatalf("PortForward returned error: %v", err)
+	}
+	defer cancel()
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, hostPort), time.Second)
+	if err != nil {
+		t.Fatalf("port-forward rejected %s: %v", ip, err)
+	}
+	_ = conn.Close()
 }
 
 func nonLoopbackIPv4() net.IP {
