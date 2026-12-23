@@ -466,6 +466,7 @@ func (c *Controller) initPodController(ctx context.Context, lifecycle resources.
 		TypedClient:                           c.conf.TypedClient,
 		ImpersonatingTypedClient:              c.conf.ImpersonatingTypedClient,
 		NodeCacheGetter:                       c.nodeCacheGetter,
+		PodFieldSelector:                      c.managePodsWithFieldSelector,
 		NodeIP:                                c.conf.NodeIP,
 		CIDR:                                  c.conf.CIDR,
 		DisregardStatusWithAnnotationSelector: c.conf.DisregardStatusWithAnnotationSelector,

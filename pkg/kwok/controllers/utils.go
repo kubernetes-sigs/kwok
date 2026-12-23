@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -37,12 +38,66 @@ import (
 	"sigs.k8s.io/kwok/pkg/utils/wait"
 )
 
+// The node cache can lag pod events at startup. Remember which pool actually
+// passed each reserved address so a deletion can recycle it without the node.
+type ipReservation struct {
+	owners    []types.UID
+	skippedBy *ipPool
+}
+
+type ipReservations struct {
+	mu   sync.Mutex
+	byIP map[string]*ipReservation
+}
+
+// Only a sequential allocation advances the cursor and needs the address
+// returned explicitly on release.
+func (r *ipReservations) held(ip string, advancing *ipPool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.byIP[ip]
+	if entry == nil {
+		return false
+	}
+	if advancing != nil {
+		entry.skippedBy = advancing
+	}
+	return true
+}
+
+// release reports whether the address belongs to the startup snapshot.
+// An unrelated deletion must never free another pod's address.
+func (r *ipReservations) release(ip string, uid types.UID) bool {
+	r.mu.Lock()
+	entry := r.byIP[ip]
+	if entry == nil {
+		r.mu.Unlock()
+		return false
+	}
+	if n := slices.Index(entry.owners, uid); n >= 0 {
+		entry.owners = slices.Delete(entry.owners, n, n+1)
+	}
+	if len(entry.owners) != 0 {
+		r.mu.Unlock()
+		return true
+	}
+	delete(r.byIP, ip)
+	r.mu.Unlock()
+
+	// Never acquire a pool lock while holding the reservations lock.
+	if entry.skippedBy != nil {
+		entry.skippedBy.Put(ip)
+	}
+	return true
+}
+
 type ipPool struct {
-	mut    sync.Mutex
-	used   map[string]struct{}
-	usable map[string]struct{}
-	cidr   *net.IPNet
-	index  int
+	reserved *ipReservations
+	mut      sync.Mutex
+	used     map[string]struct{}
+	usable   map[string]struct{}
+	cidr     *net.IPNet
+	index    int
 }
 
 func newIPPool(cidr *net.IPNet) *ipPool {
@@ -58,6 +113,9 @@ func (i *ipPool) new() string {
 		i.index++
 		ip := utilsnet.AddIP(i.cidr.IP, i.index).String()
 
+		if i.reserved != nil && i.reserved.held(ip, i) {
+			continue
+		}
 		if _, ok := i.used[ip]; ok {
 			continue
 		}
@@ -102,6 +160,10 @@ func (i *ipPool) Use(ip string) {
 	if !i.cidr.Contains(net.ParseIP(ip)) {
 		return
 	}
+	if i.reserved != nil && i.reserved.held(ip, nil) {
+		return
+	}
+	delete(i.usable, ip)
 	i.used[ip] = struct{}{}
 }
 
