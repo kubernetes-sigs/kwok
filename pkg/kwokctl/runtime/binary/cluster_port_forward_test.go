@@ -138,3 +138,58 @@ func TestPortForwardRecoversAfterFailedTargetDial(t *testing.T) {
 		t.Fatalf("unexpected echoed data: got %q, want %q", resp, payload)
 	}
 }
+
+// TestPortForwardListensOnLoopback covers
+// https://github.com/kubernetes-sigs/kwok/issues/1838: the local port must
+// not be reachable on any other address.
+func TestPortForwardListensOnLoopback(t *testing.T) {
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelCtx()
+
+	hostPort, err := utilsnet.GetUnusedPort(ctx, sets.NewSets[uint32]())
+	if err != nil {
+		t.Fatalf("failed to allocate host port: %v", err)
+	}
+
+	c := &Cluster{
+		Cluster: runtime.NewCluster("test", t.TempDir()),
+	}
+	cancel, err := c.PortForward(ctx, "test-component", "1", hostPort)
+	if err != nil {
+		t.Fatalf("PortForward returned error: %v", err)
+	}
+	defer cancel()
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", utilsnet.LocalAddress, hostPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial loopback: %v", err)
+	}
+	_ = conn.Close()
+
+	ip := nonLoopbackIPv4()
+	if ip == nil {
+		t.Fatal("no non-loopback IPv4 address to check")
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", ip, hostPort))
+	if err != nil {
+		t.Fatalf("port-forward is listening beyond loopback: %v", err)
+	}
+	_ = ln.Close()
+}
+
+func nonLoopbackIPv4() net.IP {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || ipNet.IP.IsLoopback() {
+			continue
+		}
+		if ip := ipNet.IP.To4(); ip != nil {
+			return ip
+		}
+	}
+	return nil
+}

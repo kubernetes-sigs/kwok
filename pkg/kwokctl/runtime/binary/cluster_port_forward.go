@@ -45,7 +45,7 @@ func (c *Cluster) PortForward(ctx context.Context, name string, portOrName strin
 		targetPort = uint64(port.Port)
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", hostPort))
+	listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", utilsnet.LocalAddress, hostPort))
 	if err != nil {
 		return nil, err
 	}
