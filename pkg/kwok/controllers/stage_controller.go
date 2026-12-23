@@ -478,13 +478,11 @@ loop:
 				}
 
 			case informer.Deleted:
-				resource := event.Object
-				if c.need(resource) {
-					// Cancel the delay job after the events of the resource that came before this one
-					select {
-					case c.preprocessChan <- event:
-					case <-ctx.Done():
-					}
+				// Cancel the delay job after the events of the resource that came before this one,
+				// also when the resource is disregarded, so that its state is freed
+				select {
+				case c.preprocessChan <- event:
+				case <-ctx.Done():
 				}
 			}
 		case <-ctx.Done():

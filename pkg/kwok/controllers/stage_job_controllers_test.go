@@ -647,3 +647,147 @@ func TestStageControllerStageMatchesItsResult(t *testing.T) {
 	stages := testStages(t, clocktesting.NewFakeClock(time.Now()), dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), obj), stageLifecycle(t, chainStage, "ConfigMap"), nil)
 	playChain(t, stages, stages.jobs, stages.preprocessChan, obj, "default/p")
 }
+
+// After a patch the scheduler keeps the version of our write until the object is deleted. The Deleted event of an object that
+// the controller does not manage any more must free it too, or the state of every such object stays for ever.
+func TestPodControllerDeleteOfUnmanagedPodFreesItsState(t *testing.T) {
+	cs := fake.NewClientset()
+	patched := make(chan struct{}, 1)
+	cs.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pod := podObj(a.(k8stesting.PatchAction).GetName(), "3")
+		pod.Annotations = map[string]string{"done": "1"}
+		select {
+		case patched <- struct{}{}:
+		default:
+		}
+		return true, pod, nil
+	})
+	var managed atomic.Bool
+	managed.Store(true)
+	pods, err := NewPodController(PodControllerConfig{
+		TypedClient:          cs,
+		NodeIP:               "10.0.0.1",
+		CIDR:                 "10.0.0.1/24",
+		Lifecycle:            stageLifecycle(t, markStage, "Pod"),
+		NodeGetFunc:          func(string) (*NodeInfo, bool) { return &NodeInfo{}, managed.Load() },
+		PlayStageParallelism: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan informer.Event[*corev1.Pod])
+	if err := pods.Start(t.Context(), events); err != nil {
+		t.Fatal(err)
+	}
+
+	pod := podObj("p", "1")
+	events <- informer.Event[*corev1.Pod]{Type: informer.Added, Object: pod}
+	select {
+	case <-patched:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Pod was not patched")
+	}
+	eventually(t, "the job to end and the written version to be kept", func() bool {
+		return !pods.jobs.has("default/p") && pods.jobs.size() == 1
+	})
+
+	managed.Store(false)
+	events <- informer.Event[*corev1.Pod]{Type: informer.Deleted, Object: pod}
+	eventually(t, "the state of the deleted Pod to be freed", func() bool { return pods.jobs.size() == 0 })
+}
+
+func TestStageControllerDeleteOfDisregardedResourceFreesItsState(t *testing.T) {
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	patched := make(chan struct{}, 1)
+	client.PrependReactor("patch", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := configMapObj(a.(k8stesting.PatchAction).GetName(), "3")
+		cm.SetAnnotations(map[string]string{"done": "1"})
+		select {
+		case patched <- struct{}{}:
+		default:
+		}
+		return true, cm, nil
+	})
+	stages, err := NewStageController(StageControllerConfig{
+		Clock:                                 clocktesting.NewFakeClock(time.Now()),
+		DynamicClient:                         client,
+		GVR:                                   corev1.SchemeGroupVersion.WithResource("configmaps"),
+		Lifecycle:                             stageLifecycle(t, markStage, "ConfigMap"),
+		DisregardStatusWithAnnotationSelector: "ignore=true",
+		PlayStageParallelism:                  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan informer.Event[*unstructured.Unstructured])
+	if err := stages.Start(t.Context(), events); err != nil {
+		t.Fatal(err)
+	}
+
+	events <- informer.Event[*unstructured.Unstructured]{Type: informer.Added, Object: configMapObj("p", "1")}
+	select {
+	case <-patched:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the resource was not patched")
+	}
+	eventually(t, "the job to end and the written version to be kept", func() bool {
+		return !stages.jobs.has("default/p") && stages.jobs.size() == 1
+	})
+
+	disregarded := configMapObj("p", "4")
+	disregarded.SetAnnotations(map[string]string{"ignore": "true"})
+	events <- informer.Event[*unstructured.Unstructured]{Type: informer.Deleted, Object: disregarded}
+	eventually(t, "the state of the deleted resource to be freed", func() bool { return stages.jobs.size() == 0 })
+}
+
+// Step one of a Stage writes and step two fails with an error that is retried. The event of the write of step one comes while the
+// job is played and matches the Stage, so it replaces the retry. The Stage is then played again from that event, and step two
+// must still run, while step one, which is done already, is skipped.
+func TestPodControllerEchoOfPartialWriteStillRunsTheRemainingStep(t *testing.T) {
+	cs := fake.NewClientset()
+	var ones, twos, twosDone atomic.Int32
+	twoStarted, releaseTwo := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseTwo) })
+	t.Cleanup(release)
+	cs.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		patch := a.(k8stesting.PatchAction)
+		pod := podObj(patch.GetName(), "3")
+		switch {
+		case strings.Contains(string(patch.GetPatch()), `"one"`):
+			ones.Add(1)
+			pod.Annotations = map[string]string{"one": "1"}
+		case strings.Contains(string(patch.GetPatch()), `"two"`):
+			if twos.Add(1) == 1 {
+				close(twoStarted)
+				<-releaseTwo
+				return true, nil, apierrors.NewServiceUnavailable("unavailable")
+			}
+			twosDone.Add(1)
+			pod.ResourceVersion = "5"
+			pod.Annotations = map[string]string{"one": "1", "two": "1"}
+		}
+		return true, pod, nil
+	})
+	pods := testPods(t, clocktesting.NewFakeClock(time.Now()), cs, stageLifecycle(t, twoStepStage, "Pod"), nil)
+	events := make(chan informer.Event[*corev1.Pod])
+	if err := pods.Start(t.Context(), events); err != nil {
+		t.Fatal(err)
+	}
+
+	events <- informer.Event[*corev1.Pod]{Type: informer.Added, Object: podObj("p", "1")}
+	select {
+	case <-twoStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("step two did not start")
+	}
+	echo := podObj("p", "3")
+	echo.Annotations = map[string]string{"one": "1"}
+	events <- informer.Event[*corev1.Pod]{Type: informer.Modified, Object: echo}
+	eventually(t, "the echo to wait as the pending event", func() bool { return pods.jobs.pendingOf("default/p") })
+
+	release()
+	eventually(t, "step two to be done after the echo", func() bool { return twosDone.Load() == 1 })
+	if got := ones.Load(); got != 1 {
+		t.Errorf("step one was sent %d times, want 1: it is done already and must be skipped", got)
+	}
+}

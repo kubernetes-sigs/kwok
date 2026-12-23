@@ -533,12 +533,13 @@ loop:
 				if c.need(pod) {
 					// Recycling PodIP
 					c.recyclingPodIP(ctx, pod)
+				}
 
-					// Cancel the delay job after the events of the Pod that came before this one
-					select {
-					case c.preprocessChan <- event:
-					case <-ctx.Done():
-					}
+				// Cancel the delay job after the events of the Pod that came before this one,
+				// also when the Pod is not managed any more, so that its state is freed
+				select {
+				case c.preprocessChan <- event:
+				case <-ctx.Done():
 				}
 			}
 		case <-ctx.Done():

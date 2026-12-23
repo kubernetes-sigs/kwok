@@ -215,12 +215,13 @@ loop:
 				node := event.Object
 				if _, has := c.nodesSets.Load(node.Name); has {
 					c.deleteNodeInfo(node)
+				}
 
-					// Cancel the delay job after the events of the Node that came before this one
-					select {
-					case c.preprocessChan <- event:
-					case <-ctx.Done():
-					}
+				// Cancel the delay job after the events of the Node that came before this one,
+				// also when the Node is not managed any more, so that its state is freed
+				select {
+				case c.preprocessChan <- event:
+				case <-ctx.Done():
 				}
 
 				if c.onNodeUnmanagedFunc != nil {

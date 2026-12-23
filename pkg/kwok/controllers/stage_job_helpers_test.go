@@ -30,7 +30,8 @@ import (
 )
 
 // markStage patches an object that has no "done" annotation, tickStage patches every object and so matches its own result,
-// delayedStage patches an object with the label enabled=yes after the delay in its annotation, and seenStage only sends an event.
+// delayedStage patches an object with the label enabled=yes after the delay in its annotation, twoStepStage patches in two steps
+// until the second one is done, and seenStage only sends an event.
 const (
 	markStage = `
 apiVersion: kwok.x-k8s.io/v1alpha1
@@ -65,6 +66,28 @@ spec:
       template: |
         annotations:
           tick: "{{ .metadata.resourceVersion }}"
+`
+	twoStepStage = `
+apiVersion: kwok.x-k8s.io/v1alpha1
+kind: Stage
+metadata: {name: two-steps}
+spec:
+  resourceRef: {apiGroup: v1, kind: %s}
+  selector:
+    matchExpressions:
+    - {key: '.metadata.annotations["two"]', operator: DoesNotExist}
+  next:
+    patches:
+    - root: metadata
+      type: merge
+      template: |
+        annotations:
+          one: "1"
+    - root: metadata
+      type: merge
+      template: |
+        annotations:
+          two: "1"
 `
 	seenStage = `
 apiVersion: kwok.x-k8s.io/v1alpha1
@@ -128,4 +151,19 @@ func configMapObj(name, resourceVersion string) *unstructured.Unstructured {
 		"kind":       "ConfigMap",
 		"metadata":   map[string]any{"name": name, "namespace": "default", "resourceVersion": resourceVersion},
 	}}
+}
+
+// size is the number of objects that the scheduler keeps a state for.
+func (s *stageJobScheduler[T]) size() int {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	return len(s.keys)
+}
+
+// pendingOf tells whether an event waits while the job of the object is played.
+func (s *stageJobScheduler[T]) pendingOf(key string) bool {
+	s.mut.Lock()
+	defer s.mut.Unlock()
+	st := s.keys[key]
+	return st != nil && st.pending != nil
 }
