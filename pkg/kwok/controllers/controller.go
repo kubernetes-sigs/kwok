@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -62,8 +63,10 @@ type Controller struct {
 
 	stagesManager *StagesManager
 
-	nodes       *NodeController
-	pods        *PodController
+	// nodes and pods are set when their stage is started.
+	// The stages start in random order and other goroutines read them.
+	nodes       atomic.Pointer[NodeController]
+	pods        atomic.Pointer[PodController]
 	nodeLeases  *NodeLeaseController
 	broadcaster record.EventBroadcaster
 	recorder    record.EventRecorder
@@ -332,7 +335,7 @@ func (c *Controller) nodeLeaseSyncWorker(ctx context.Context) {
 		}
 
 		// Avoid slow cache synchronization, which may be judged as unmanaged.
-		c.nodes.ManageNode(node)
+		c.nodes.Load().ManageNode(node)
 	}
 }
 
@@ -428,7 +431,8 @@ func (c *Controller) onNodeUnmanaged(nodeName string) {
 }
 
 func (c *Controller) initNodeController(ctx context.Context, lifecycle resources.Getter[lifecycle.Lifecycle]) (err error) {
-	c.nodes, err = NewNodeController(NodeControllerConfig{
+	var nodes *NodeController
+	nodes, err = NewNodeController(NodeControllerConfig{
 		Clock:                                 c.conf.Clock,
 		DynamicClient:                         c.conf.DynamicClient,
 		RESTMapper:                            c.conf.RESTMapper,
@@ -451,7 +455,8 @@ func (c *Controller) initNodeController(ctx context.Context, lifecycle resources
 	if err != nil {
 		return fmt.Errorf("failed to create nodes controller: %w", err)
 	}
-	err = c.nodes.Start(ctx, c.nodesChan)
+	c.nodes.Store(nodes)
+	err = nodes.Start(ctx, c.nodesChan)
 	if err != nil {
 		return fmt.Errorf("failed to start nodes controller: %w", err)
 	}
@@ -459,7 +464,8 @@ func (c *Controller) initNodeController(ctx context.Context, lifecycle resources
 	return nil
 }
 func (c *Controller) initPodController(ctx context.Context, lifecycle resources.Getter[lifecycle.Lifecycle]) (err error) {
-	c.pods, err = NewPodController(PodControllerConfig{
+	var pods *PodController
+	pods, err = NewPodController(PodControllerConfig{
 		Clock:                                 c.conf.Clock,
 		DynamicClient:                         c.conf.DynamicClient,
 		RESTMapper:                            c.conf.RESTMapper,
@@ -473,11 +479,12 @@ func (c *Controller) initPodController(ctx context.Context, lifecycle resources.
 		Lifecycle:                             lifecycle,
 		PlayStageParallelism:                  c.conf.PodPlayStageParallelism,
 		NodeGetFunc: func(nodeName string) (*NodeInfo, bool) {
-			if c.nodes == nil {
+			nodes := c.nodes.Load()
+			if nodes == nil {
 				return nil, false
 			}
 
-			return c.nodes.Get(nodeName)
+			return nodes.Get(nodeName)
 		},
 		FuncMap:       c.conf.FuncMap,
 		Recorder:      c.recorder,
@@ -488,7 +495,8 @@ func (c *Controller) initPodController(ctx context.Context, lifecycle resources.
 		return fmt.Errorf("failed to create pods controller: %w", err)
 	}
 
-	err = c.pods.Start(ctx, c.podsChan)
+	c.pods.Store(pods)
+	err = pods.Start(ctx, c.podsChan)
 	if err != nil {
 		return fmt.Errorf("failed to start pods controller: %w", err)
 	}
@@ -603,18 +611,20 @@ func (c *Controller) podsOnNodeSyncWorker(ctx context.Context) {
 
 // ListNodes returns all nodes
 func (c *Controller) ListNodes() []string {
-	if c.nodes == nil {
+	nodes := c.nodes.Load()
+	if nodes == nil {
 		return nil
 	}
-	return c.nodes.List()
+	return nodes.List()
 }
 
 // ListPods returns all pods on the given node
 func (c *Controller) ListPods(nodeName string) ([]log.ObjectRef, bool) {
-	if c.pods == nil {
+	pods := c.pods.Load()
+	if pods == nil {
 		return nil, false
 	}
-	return c.pods.List(nodeName)
+	return pods.List(nodeName)
 }
 
 // GetPodCache returns the pod cache
@@ -629,10 +639,11 @@ func (c *Controller) GetNodeCache() informer.Getter[*corev1.Node] {
 
 // StartedContainersTotal returns the total number of containers started
 func (c *Controller) StartedContainersTotal(nodeName string) int64 {
-	if c.nodes == nil {
+	nodes := c.nodes.Load()
+	if nodes == nil {
 		return 0
 	}
-	nodeInfo, ok := c.nodes.Get(nodeName)
+	nodeInfo, ok := nodes.Get(nodeName)
 	if !ok {
 		return 0
 	}

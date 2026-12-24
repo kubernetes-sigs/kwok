@@ -19,7 +19,7 @@ require (
 	github.com/spf13/pflag v1.0.10
 	github.com/wzshiming/cmux v0.4.2
 	github.com/wzshiming/ctc v1.2.3
-	github.com/wzshiming/easycel v0.6.0
+	github.com/wzshiming/easycel v0.6.1
 	github.com/wzshiming/httpseek v0.6.1
 	go.opentelemetry.io/contrib/instrumentation/github.com/emicklei/go-restful/otelrestful v0.69.0
 	go.opentelemetry.io/otel v1.47.0
