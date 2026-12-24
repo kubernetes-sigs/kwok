@@ -17,8 +17,10 @@ limitations under the License.
 package net
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +28,7 @@ import (
 
 func TestListenLocalhost(t *testing.T) {
 	port := freePort(t)
-	listener, err := Listen([]string{"localhost"}, port)
+	listener, _, _, err := Listen(context.Background(), []string{"localhost"}, port)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -47,7 +49,7 @@ func TestListenAllInterfaces(t *testing.T) {
 		t.Skip("no non-loopback IPv4 address")
 	}
 	port := freePort(t)
-	listener, err := Listen([]string{PublicAddress}, port)
+	listener, _, _, err := Listen(context.Background(), []string{PublicAddress}, port)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -61,7 +63,7 @@ func TestListenExplicitLoopbackIsIPv4Only(t *testing.T) {
 		t.Skip("no IPv6 loopback")
 	}
 	port := freePort(t)
-	listener, err := Listen([]string{LocalAddress}, port)
+	listener, _, _, err := Listen(context.Background(), []string{LocalAddress}, port)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
@@ -72,14 +74,14 @@ func TestListenExplicitLoopbackIsIPv4Only(t *testing.T) {
 }
 
 func TestListenRejectsName(t *testing.T) {
-	_, err := Listen([]string{"example.com"}, 0)
+	_, _, _, err := Listen(context.Background(), []string{"example.com"}, 0)
 	if err == nil || !strings.Contains(err.Error(), "example.com is not a valid IP") {
 		t.Fatalf("Listen error = %v", err)
 	}
 }
 
 func TestListenRequiresAddress(t *testing.T) {
-	_, err := Listen(nil, 0)
+	_, _, _, err := Listen(context.Background(), nil, 0)
 	if err == nil || !strings.Contains(err.Error(), "at least 1 address") {
 		t.Fatalf("Listen error = %v", err)
 	}
@@ -87,11 +89,66 @@ func TestListenRequiresAddress(t *testing.T) {
 
 func TestListenAnyAddressFailureClosesPartial(t *testing.T) {
 	port := freePort(t)
-	_, err := Listen([]string{LocalAddress, "192.0.2.1"}, port)
+	_, _, _, err := Listen(context.Background(), []string{LocalAddress, "192.0.2.1"}, port)
 	if err == nil {
 		t.Fatal("Listen succeeded, want failure")
 	}
 	mustNotDial(t, net.JoinHostPort(LocalAddress, fmt.Sprint(port)))
+}
+
+func TestListenPortZeroUsesTheSamePort(t *testing.T) {
+	if !loopbackIPv6() {
+		t.Skip("no IPv6 loopback")
+	}
+	listener, bound, skipped, err := Listen(context.Background(), []string{"localhost"}, 0)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	if len(skipped) != 0 {
+		t.Fatalf("skipped = %v", skipped)
+	}
+	if len(bound) != 2 {
+		t.Fatalf("bound = %v", bound)
+	}
+	_, port4, err := net.SplitHostPort(bound[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port6, err := net.SplitHostPort(bound[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port4 != port6 || port4 == "0" {
+		t.Fatalf("bound ports = %s and %s", port4, port6)
+	}
+	mustDial(t, bound[0])
+	mustDial(t, bound[1])
+}
+
+func TestListenLocalhostReportsSkippedAddress(t *testing.T) {
+	if !loopbackIPv6() {
+		t.Skip("no IPv6 loopback")
+	}
+	port := freePort(t)
+	held, err := net.Listen("tcp4", net.JoinHostPort(LocalAddress, strconv.FormatUint(uint64(port), 10)))
+	if err != nil {
+		t.Fatalf("hold %s: %v", LocalAddress, err)
+	}
+	defer func() { _ = held.Close() }()
+
+	listener, bound, skipped, err := Listen(context.Background(), []string{"localhost"}, port)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	if len(skipped) == 0 {
+		t.Fatal("skipped is empty")
+	}
+	if len(bound) != 1 || !strings.Contains(bound[0], "::1") {
+		t.Fatalf("bound = %v", bound)
+	}
+	mustDial(t, net.JoinHostPort("::1", strconv.FormatUint(uint64(port), 10)))
 }
 
 func freePort(t *testing.T) uint32 {

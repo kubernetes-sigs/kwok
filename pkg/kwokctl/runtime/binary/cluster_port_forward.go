@@ -45,7 +45,7 @@ func (c *Cluster) PortForward(ctx context.Context, name string, portOrName strin
 		targetPort = uint64(port.Port)
 	}
 
-	listener, err := utilsnet.Listen(addresses, hostPort)
+	listener, bound, skipped, err := utilsnet.Listen(ctx, addresses, hostPort)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +56,7 @@ func (c *Cluster) PortForward(ctx context.Context, name string, portOrName strin
 	}()
 
 	logger := log.FromContext(ctx)
+	utilsnet.LogForwarding(ctx, bound, skipped, targetPort)
 	cancel = func() {
 		_ = listener.Close()
 	}

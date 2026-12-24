@@ -17,12 +17,16 @@ limitations under the License.
 package net
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
+
+	"sigs.k8s.io/kwok/pkg/log"
 )
 
 // failureModeAll succeeds when at least one address in the group binds.
@@ -31,6 +35,9 @@ import (
 const (
 	failureModeAll = "all"
 	failureModeAny = "any"
+
+	// networkClosedError is the accept error kubectl ignores while shutting down.
+	networkClosedError = "use of closed network connection"
 )
 
 type listenAddress struct {
@@ -42,22 +49,27 @@ type listenAddress struct {
 // Listen listens on addresses the way kubectl port-forward --address does.
 // localhost listens on 127.0.0.1 and ::1 and succeeds when either binds.
 // Any other value must be an IP and must bind.
-func Listen(addresses []string, port uint32) (net.Listener, error) {
+// bound is every host:port that accepted a listener. skipped is set when
+// localhost binds one address and not the other. A port of 0 reuses the port
+// from the first successful bind.
+func Listen(ctx context.Context, addresses []string, port uint32) (net.Listener, []string, []error, error) {
 	parsed, err := parseListenAddresses(addresses)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
-	portText := strconv.FormatUint(uint64(port), 10)
+	listenPort := port
 	listeners := make([]net.Listener, 0, len(parsed))
+	bound := make([]string, 0, len(parsed))
 	var listenErrs []error
 	allBound := 0
 	allFailed := 0
 	anyFailed := 0
 	for _, addr := range parsed {
+		portText := strconv.FormatUint(uint64(listenPort), 10)
 		listener, err := net.Listen(addr.network, net.JoinHostPort(addr.address, portText))
 		if err != nil {
-			listenErrs = append(listenErrs, fmt.Errorf("unable to create listener: Error %s", err))
+			listenErrs = append(listenErrs, fmt.Errorf("unable to create listener: Error %w", err))
 			if addr.failureMode == failureModeAll {
 				allFailed++
 			} else {
@@ -65,21 +77,53 @@ func Listen(addresses []string, port uint32) (net.Listener, error) {
 			}
 			continue
 		}
+		if listenPort == 0 {
+			tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+			if !ok {
+				_ = listener.Close()
+				closeListeners(listeners)
+				return nil, nil, nil, fmt.Errorf("listener address is %T", listener.Addr())
+			}
+			listenPort = uint32(tcpAddr.Port)
+			portText = strconv.FormatUint(uint64(listenPort), 10)
+		}
+		bound = append(bound, net.JoinHostPort(addr.address, portText))
 		listeners = append(listeners, listener)
 		if addr.failureMode == failureModeAll {
 			allBound++
 		}
 	}
 	if (allBound == 0 && allFailed > 0) || anyFailed > 0 {
-		for _, listener := range listeners {
-			_ = listener.Close()
-		}
-		return nil, fmt.Errorf("listeners failed to create with the following errors: %v", listenErrs)
+		closeListeners(listeners)
+		return nil, nil, nil, errors.Join(listenErrs...)
 	}
+
+	var ln net.Listener
 	if len(listeners) == 1 {
-		return listeners[0], nil
+		ln = listeners[0]
+	} else {
+		ln = newMultiListener(ctx, listeners)
 	}
-	return newMultiListener(listeners), nil
+	return ln, bound, listenErrs, nil
+}
+
+// LogForwarding logs each bound address, and any address that was skipped, the way kubectl port-forward does.
+func LogForwarding(ctx context.Context, bound []string, skipped []error, targetPort uint64) {
+	logger := log.FromContext(ctx)
+	for _, address := range bound {
+		logger.Info(fmt.Sprintf("Forwarding from %s -> %d", address, targetPort))
+	}
+	for _, err := range skipped {
+		logger.Warn("skipping listen address",
+			"err", err,
+		)
+	}
+}
+
+func closeListeners(listeners []net.Listener) {
+	for _, listener := range listeners {
+		_ = listener.Close()
+	}
 }
 
 func parseListenAddresses(addresses []string) ([]listenAddress, error) {
@@ -126,7 +170,8 @@ type multiListener struct {
 	closeOnce sync.Once
 }
 
-func newMultiListener(listeners []net.Listener) net.Listener {
+func newMultiListener(ctx context.Context, listeners []net.Listener) net.Listener {
+	logger := log.FromContext(ctx)
 	m := &multiListener{
 		listeners: listeners,
 		conns:     make(chan net.Conn),
@@ -140,6 +185,12 @@ func newMultiListener(listeners []net.Listener) net.Listener {
 			for {
 				conn, err := listener.Accept()
 				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), networkClosedError) {
+						logger.Error("Error accepting connection",
+							"err", err,
+							"address", listener.Addr().String(),
+						)
+					}
 					return
 				}
 				select {

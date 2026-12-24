@@ -110,10 +110,11 @@ func (c *Cluster) PortForward(ctx context.Context, name string, portOrName strin
 		}
 	}()
 
-	listener, err := utilsnet.Listen(addresses, hostPort)
+	listener, bound, skipped, err := utilsnet.Listen(ctx, addresses, hostPort)
 	if err != nil {
 		return nil, err
 	}
+	utilsnet.LogForwarding(ctx, bound, skipped, targetPort)
 	defer func() {
 		if retErr != nil {
 			_ = listener.Close()
