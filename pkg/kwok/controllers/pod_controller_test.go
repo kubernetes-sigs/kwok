@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -386,5 +387,110 @@ func TestPodController(t *testing.T) {
 	}, wait.WithContinueOnError(10))
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPodControllerRestoresPodIPsOnRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		duplicate bool
+		cidrs     []string
+		existing  corev1.PodStatus
+		want      []corev1.PodIP
+	}{
+		{
+			name:     "default CIDR and legacy podIP",
+			existing: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.100.0.1"},
+			want:     []corev1.PodIP{{IP: "10.100.0.2"}},
+		},
+		{
+			name:      "two observed owners",
+			duplicate: true,
+			existing:  corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.100.0.1"},
+			want:      []corev1.PodIP{{IP: "10.100.0.2"}},
+		},
+		{
+			name:     "dual-stack node",
+			cidrs:    []string{secondPodCIDR, "fd00::/64"},
+			existing: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "172.100.0.1", PodIPs: []corev1.PodIP{{IP: "172.100.0.1"}, {IP: "fd00:0000:0000:0000:0000:0000:0000:0001"}}},
+			want:     []corev1.PodIP{{IP: "172.100.0.2"}, {IP: "fd00::2"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			node := &corev1.Node{Name: "node", Spec: corev1.NodeSpec{PodCIDRs: tt.cidrs}}
+			running := &corev1.Pod{Name: "running", UID: "running", Namespace: "default", Spec: corev1.PodSpec{NodeName: node.Name}, Status: tt.existing}
+			pending := &corev1.Pod{Name: "pending", Namespace: "default", Spec: corev1.PodSpec{NodeName: node.Name}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+			clientset := fake.NewClientset(node, running, pending)
+			duplicate := running.DeepCopy()
+			duplicate.Name, duplicate.UID = "duplicate", "duplicate"
+			nodes := informer.NewInformer[*corev1.Node, *corev1.NodeList](clientset.CoreV1().Nodes())
+			cache, err := nodes.WatchWithCache(ctx, informer.Option{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "node cache", func() bool { _, ok := cache.Get(node.Name); return ok })
+			stage, err := config.UnmarshalWithType[*internalversion.Stage](podfast.DefaultPodReady)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lc, err := lifecycle.NewLifecycle([]*internalversion.Stage{stage})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pods, err := NewPodController(PodControllerConfig{
+				TypedClient:          clientset,
+				NodeCacheGetter:      cache,
+				NodeIP:               defaultNodeIP,
+				CIDR:                 defaultPodCIDR,
+				NodeGetFunc:          func(string) (*NodeInfo, bool) { return &NodeInfo{}, true },
+				Lifecycle:            resources.NewStaticGetter(lc),
+				PlayStageParallelism: 1,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := make(chan informer.Event[*corev1.Pod])
+			if err := pods.Start(ctx, events); err != nil {
+				t.Fatal(err)
+			}
+			for _, action := range clientset.Actions() {
+				if action.Matches("list", "pods") {
+					t.Fatal("Start must not list pods")
+				}
+			}
+			events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: running}
+			if tt.duplicate {
+				events <- informer.Event[*corev1.Pod]{Type: informer.Added, Object: duplicate}
+				events <- informer.Event[*corev1.Pod]{Type: informer.Modified, Object: duplicate}
+				// Deleting one of two existing owners must not release the other's address.
+				events <- informer.Event[*corev1.Pod]{Type: informer.Deleted, Object: duplicate}
+			}
+			events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: pending}
+			var got *corev1.Pod
+			eventually(t, "pending Pod to start", func() bool {
+				got, err = clientset.CoreV1().Pods(pending.Namespace).Get(ctx, pending.Name, metav1.GetOptions{})
+				return err == nil && got.Status.Phase == corev1.PodRunning
+			})
+			if !reflect.DeepEqual(got.Status.PodIPs, tt.want) {
+				t.Fatalf("allocated %v, want %v while %s still owns %s", got.Status.PodIPs, tt.want, running.Name, running.Status.PodIP)
+			}
+			events <- informer.Event[*corev1.Pod]{Type: informer.Deleted, Object: running}
+			// Wait for the deletion to finish before requesting another address.
+			events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: got}
+			ip, err := pods.funcPodIPWith(node.Name, false, "", "replacement", "default")
+			if err != nil || ip != running.Status.PodIP {
+				t.Fatalf("after deletion got %q, %v, want recycled IP %q", ip, err, running.Status.PodIP)
+			}
+			if len(tt.cidrs) > 1 {
+				pool, err := pods.ipPool(tt.cidrs[1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := pool.Get(); got != "fd00::1" {
+					t.Fatalf("after deletion got %s, want recycled IPv6 address fd00::1", got)
+				}
+			}
+		})
 	}
 }
