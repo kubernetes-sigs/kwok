@@ -116,11 +116,11 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --auto-compaction-retention=1 \
   --quota-backend-bytes=8589934592 \
   --data-dir=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/etcd \
-  --initial-advertise-peer-urls=http://0.0.0.0:32766 \
-  --listen-peer-urls=http://0.0.0.0:32766 \
-  --advertise-client-urls=http://0.0.0.0:32765 \
-  --listen-client-urls=http://0.0.0.0:32765 \
-  --initial-cluster=node0=http://0.0.0.0:32766 \
+  --initial-advertise-peer-urls=http://127.0.0.1:32766 \
+  --listen-peer-urls=http://127.0.0.1:32766 \
+  --advertise-client-urls=http://127.0.0.1:32765 \
+  --listen-client-urls=http://127.0.0.1:32765 \
+  --initial-cluster=node0=http://127.0.0.1:32766 \
   --log-level=debug \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/etcd.log \
   2>&1 \
@@ -137,7 +137,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --enable-priority-and-fairness=false \
   --etcd-servers=http://127.0.0.1:32765 \
   --authorization-mode=Node,RBAC \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=32764 \
   --tls-cert-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/admin.crt \
   --tls-private-key-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/admin.key \
@@ -164,7 +164,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-monitor-grace-period=3m20s \
   --kubeconfig=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/kubeconfig.yaml \
   --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=32762 \
   --root-ca-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/ca.crt \
   --service-account-private-key-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/admin.key \
@@ -180,7 +180,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   kube-scheduler \
   --kubeconfig=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/kubeconfig.yaml \
   --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=32761 \
   --kube-api-qps=5000 \
   --kube-api-burst=10000 \
@@ -200,7 +200,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-ip= \
   --node-name=localhost \
   --node-port=32763 \
-  --server-address=0.0.0.0:32763 \
+  --server-address=127.0.0.1:32763 \
   --node-lease-duration-seconds=200 \
   --v=-4 \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/kwok-controller.log \
@@ -211,7 +211,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   TEST_KEY=TEST_VALUE \
   prometheus \
   --config.file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/prometheus.yaml \
-  --web.listen-address=0.0.0.0:9090 \
+  --web.listen-address=127.0.0.1:9090 \
   --log.level=debug \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/prometheus.log \
   2>&1 \
