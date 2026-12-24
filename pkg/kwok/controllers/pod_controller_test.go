@@ -18,7 +18,6 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -27,13 +26,10 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
 
 	podfast "sigs.k8s.io/kwok/kustomize/stage/pod/fast"
 	"sigs.k8s.io/kwok/pkg/apis/internalversion"
@@ -396,17 +392,22 @@ func TestPodController(t *testing.T) {
 
 func TestPodControllerRestoresPodIPsOnRestart(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
-		runningFirst bool
-		cidrs        []string
-		existing     corev1.PodStatus
-		want         []corev1.PodIP
+		name      string
+		duplicate bool
+		cidrs     []string
+		existing  corev1.PodStatus
+		want      []corev1.PodIP
 	}{
 		{
-			name:         "default CIDR and legacy podIP",
-			runningFirst: true,
-			existing:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.100.0.1"},
-			want:         []corev1.PodIP{{IP: "10.100.0.2"}},
+			name:     "default CIDR and legacy podIP",
+			existing: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.100.0.1"},
+			want:     []corev1.PodIP{{IP: "10.100.0.2"}},
+		},
+		{
+			name:      "two observed owners",
+			duplicate: true,
+			existing:  corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.100.0.1"},
+			want:      []corev1.PodIP{{IP: "10.100.0.2"}},
 		},
 		{
 			name:     "dual-stack node",
@@ -423,11 +424,6 @@ func TestPodControllerRestoresPodIPsOnRestart(t *testing.T) {
 			clientset := fake.NewClientset(node, running, pending)
 			duplicate := running.DeepCopy()
 			duplicate.Name, duplicate.UID = "duplicate", "duplicate"
-			if tt.runningFirst {
-				if _, err := clientset.CoreV1().Pods(duplicate.Namespace).Create(ctx, duplicate, metav1.CreateOptions{}); err != nil {
-					t.Fatal(err)
-				}
-			}
 			nodes := informer.NewInformer[*corev1.Node, *corev1.NodeList](clientset.CoreV1().Nodes())
 			cache, err := nodes.WatchWithCache(ctx, informer.Option{}, nil)
 			if err != nil {
@@ -458,8 +454,15 @@ func TestPodControllerRestoresPodIPsOnRestart(t *testing.T) {
 			if err := pods.Start(ctx, events); err != nil {
 				t.Fatal(err)
 			}
-			if tt.runningFirst {
-				events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: running}
+			for _, action := range clientset.Actions() {
+				if action.Matches("list", "pods") {
+					t.Fatal("Start must not list pods")
+				}
+			}
+			events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: running}
+			if tt.duplicate {
+				events <- informer.Event[*corev1.Pod]{Type: informer.Added, Object: duplicate}
+				events <- informer.Event[*corev1.Pod]{Type: informer.Modified, Object: duplicate}
 				// Deleting one of two existing owners must not release the other's address.
 				events <- informer.Event[*corev1.Pod]{Type: informer.Deleted, Object: duplicate}
 			}
@@ -471,9 +474,6 @@ func TestPodControllerRestoresPodIPsOnRestart(t *testing.T) {
 			})
 			if !reflect.DeepEqual(got.Status.PodIPs, tt.want) {
 				t.Fatalf("allocated %v, want %v while %s still owns %s", got.Status.PodIPs, tt.want, running.Name, running.Status.PodIP)
-			}
-			if !tt.runningFirst {
-				events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: running}
 			}
 			events <- informer.Event[*corev1.Pod]{Type: informer.Deleted, Object: running}
 			// Wait for the deletion to finish before requesting another address.
@@ -492,48 +492,5 @@ func TestPodControllerRestoresPodIPsOnRestart(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestPodControllerWaitsForInitialPodIPs(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cs := fake.NewClientset()
-	cs.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		cancel()
-		return true, nil, apierrors.NewTooManyRequests("retry", 1)
-	})
-	pods, err := NewPodController(PodControllerConfig{TypedClient: cs, PlayStageParallelism: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pods.Start(ctx, nil); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected canceled startup after failed Pod list, got %v", err)
-	}
-}
-
-func TestPodControllerReleaseBeforeNodeSync(t *testing.T) {
-	ctx := t.Context()
-	pod := &corev1.Pod{Name: "running", Namespace: "default", UID: "owner", Spec: corev1.PodSpec{NodeName: "node"}, Status: corev1.PodStatus{PodIP: "10.100.0.1", Phase: corev1.PodRunning}}
-	c, err := NewPodController(PodControllerConfig{
-		TypedClient: fake.NewClientset(pod),
-		NodeGetFunc: func(string) (*NodeInfo, bool) { return nil, false },
-		CIDR:        defaultPodCIDR, PlayStageParallelism: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	events := make(chan informer.Event[*corev1.Pod])
-	if err := c.Start(ctx, events); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.funcPodIP(); got != "10.100.0.2" {
-		t.Fatalf("while held got %s, want 10.100.0.2", got)
-	}
-	events <- informer.Event[*corev1.Pod]{Type: informer.Deleted, Object: pod}
-	// A second event ensures the deletion was processed before the next allocation.
-	events <- informer.Event[*corev1.Pod]{Type: informer.Sync, Object: pod}
-	if got := c.funcPodIP(); got != pod.Status.PodIP {
-		t.Fatalf("after deletion before node sync got %s, want %s", got, pod.Status.PodIP)
 	}
 }

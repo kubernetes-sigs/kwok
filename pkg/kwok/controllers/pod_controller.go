@@ -28,11 +28,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/pager"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/clock"
 
@@ -68,8 +66,6 @@ type PodController struct {
 	defaultCIDR                           string
 	nodeGetFunc                           func(nodeName string) (*NodeInfo, bool)
 	ipPools                               utilsmaps.SyncMap[string, *ipPool]
-	initialPodIPs                         ipReservations
-	podFieldSelector                      string
 	renderer                              gotpl.Renderer
 	podsSets                              utilsmaps.SyncMap[log.ObjectRef, *PodInfo]
 	podsOnNode                            utilsmaps.SyncMap[string, *utilsmaps.SyncMap[log.ObjectRef, *PodInfo]]
@@ -96,7 +92,6 @@ type PodControllerConfig struct {
 	TypedClient                           kubernetes.Interface
 	ImpersonatingTypedClient              client.TypedClientImpersonator
 	NodeCacheGetter                       informer.Getter[*corev1.Node]
-	PodFieldSelector                      string
 	DisregardStatusWithAnnotationSelector string
 	DisregardStatusWithLabelSelector      string
 	NodeIP                                string
@@ -138,7 +133,6 @@ func NewPodController(conf PodControllerConfig) (*PodController, error) {
 		typedClient:                           conf.TypedClient,
 		impersonatingTypedClient:              conf.ImpersonatingTypedClient,
 		nodeCacheGetter:                       conf.NodeCacheGetter,
-		podFieldSelector:                      conf.PodFieldSelector,
 		disregardStatusWithAnnotationSelector: disregardStatusWithAnnotationSelector,
 		disregardStatusWithLabelSelector:      disregardStatusWithLabelSelector,
 		nodeIP:                                conf.NodeIP,
@@ -168,68 +162,12 @@ func NewPodController(conf PodControllerConfig) (*PodController, error) {
 // Start starts the fake pod controller
 // It will modify the pods status to we want
 func (c *PodController) Start(ctx context.Context, events <-chan informer.Event[*corev1.Pod]) error {
-	if err := c.reservePodIPs(ctx); err != nil {
-		return fmt.Errorf("reserve existing pod IPs: %w", err)
-	}
-
 	go c.preprocessWorker(ctx)
 	for i := uint(0); i < c.playStageParallelism; i++ {
 		go c.playStageWorker(ctx)
 	}
 	go c.watchResources(ctx, events)
 	return nil
-}
-
-// Reserve addresses before any stage can allocate an IP. Pod events can arrive
-// in any order, and the node cache may not yet have the corresponding CIDRs.
-func (c *PodController) reservePodIPs(ctx context.Context) error {
-	pods := c.typedClient.CoreV1().Pods(corev1.NamespaceAll)
-	list := pager.New(func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-		var page *corev1.PodList
-		err := wait.Poll(ctx, func(ctx context.Context) (bool, error) {
-			var err error
-			page, err = pods.List(ctx, opts)
-			if err != nil && shouldRetry(err) {
-				return false, nil
-			}
-			return err == nil, err
-		}, wait.WithImmediate())
-		return page, err
-	})
-	c.initialPodIPs.byIP = make(map[string]*ipReservation)
-	opts := metav1.ListOptions{FieldSelector: c.podFieldSelector}
-	return list.EachListItem(ctx, opts, func(obj runtime.Object) error {
-		pod := obj.(*corev1.Pod)
-		if pod.Spec.HostNetwork || pod.Spec.NodeName == "" {
-			return nil
-		}
-		for _, ip := range podStatusIPs(pod) {
-			entry := c.initialPodIPs.byIP[ip]
-			if entry == nil {
-				entry = &ipReservation{}
-				c.initialPodIPs.byIP[ip] = entry
-			}
-			entry.owners = append(entry.owners, pod.UID)
-		}
-		return nil
-	})
-}
-
-// Use the same address spelling as the pool, including for expanded IPv6.
-func podStatusIPs(pod *corev1.Pod) []string {
-	var ips []string
-	if len(pod.Status.PodIPs) == 0 && pod.Status.PodIP != "" {
-		ips = []string{pod.Status.PodIP}
-	}
-	for _, ip := range pod.Status.PodIPs {
-		ips = append(ips, ip.IP)
-	}
-	for i, ip := range ips {
-		if parsed := net.ParseIP(ip); parsed != nil {
-			ips[i] = parsed.String()
-		}
-	}
-	return ips
 }
 
 // deleteResource deletes a pod
@@ -414,7 +352,6 @@ func (c *PodController) playStage(ctx context.Context, pod *corev1.Pod, stage *l
 			return nil
 		},
 		func(patch *lifecycle.Patch) error {
-			c.markPodIP(ctx, pod)
 			changed, err := checkNeedPatchWithTyped(pod, patch.Data, patch.Type)
 			if err != nil {
 				return fmt.Errorf("failed to check need patch for pod %s: %w", pod.Name, err)
@@ -564,6 +501,11 @@ loop:
 					c.putPodInfo(pod)
 				}
 				if c.need(pod) {
+					// Running pods may never match a stage after a restart. Restore
+					// their IPs as observed, without blocking startup on a pod list.
+					if pod.Status.PodIP != "" || len(pod.Status.PodIPs) != 0 {
+						c.markPodIP(ctx, pod)
+					}
 					if c.readOnly(pod.Spec.NodeName) {
 						logger.Debug("Skip pod",
 							"reason", "read only",
@@ -596,9 +538,10 @@ loop:
 				if c.enableMetrics {
 					c.deletePodInfo(pod)
 				}
-				managed := c.need(pod)
-				c.recyclingPodIP(ctx, pod, managed)
-				if managed {
+				if c.need(pod) {
+					// Recycling PodIP
+					c.recyclingPodIP(ctx, pod)
+
 					// Cancel the delay job after the events of the Pod that came before this one
 					select {
 					case c.preprocessChan <- event:
@@ -625,60 +568,29 @@ func (c *PodController) ipPool(cidr string) (*ipPool, error) {
 	}
 
 	pool = newIPPool(ipnet)
-	pool.reserved = &c.initialPodIPs
 	pool, _ = c.ipPools.LoadOrStore(cidr, pool)
 	return pool, nil
 }
 
-// Release startup reservations even if the node is no longer managed.
-func (c *PodController) recyclingPodIP(ctx context.Context, pod *corev1.Pod, managed bool) {
-	if pod.Spec.HostNetwork {
-		return
+// Use the same address spelling as the pool, including for expanded IPv6.
+func podStatusIPs(pod *corev1.Pod) []string {
+	var ips []string
+	if len(pod.Status.PodIPs) == 0 && pod.Status.PodIP != "" {
+		ips = []string{pod.Status.PodIP}
 	}
-	ips := podStatusIPs(pod)
+	for _, ip := range pod.Status.PodIPs {
+		ips = append(ips, ip.IP)
+	}
 	for i, ip := range ips {
-		if c.initialPodIPs.release(ip, pod.UID) {
-			ips[i] = ""
+		if parsed := net.ParseIP(ip); parsed != nil {
+			ips[i] = parsed.String()
 		}
 	}
-	if !managed || c.nodeCacheGetter == nil {
-		return
-	}
-
-	node, ok := c.nodeCacheGetter.Get(pod.Spec.NodeName)
-	if !ok {
-		return
-	}
-
-	cidrs := []string{c.defaultCIDR}
-	if len(node.Spec.PodCIDRs) != 0 {
-		cidrs = node.Spec.PodCIDRs
-	} else if node.Spec.PodCIDR != "" {
-		cidrs = []string{node.Spec.PodCIDR}
-	}
-
-	for i, ip := range ips {
-		if ip == "" {
-			continue
-		}
-		if i >= len(cidrs) {
-			break
-		}
-		pool, err := c.ipPool(cidrs[i])
-		if err != nil {
-			logger := log.FromContext(ctx)
-			logger.Error("Failed to get ip pool",
-				"err", err,
-				"pod", log.KObj(pod),
-				"node", pod.Spec.NodeName,
-			)
-		} else {
-			pool.Put(ip)
-		}
-	}
+	return ips
 }
 
-func (c *PodController) markPodIP(ctx context.Context, pod *corev1.Pod) {
+// recyclingPodIP recycling pod ip
+func (c *PodController) recyclingPodIP(ctx context.Context, pod *corev1.Pod) {
 	// Skip host network
 	if pod.Spec.HostNetwork {
 		return
@@ -718,7 +630,42 @@ func (c *PodController) markPodIP(ctx context.Context, pod *corev1.Pod) {
 				"node", pod.Spec.NodeName,
 			)
 		} else {
-			pool.Use(ip)
+			pool.Put(ip, pod.UID)
+		}
+	}
+}
+
+func (c *PodController) markPodIP(ctx context.Context, pod *corev1.Pod) {
+	if pod.Spec.HostNetwork || pod.Spec.NodeName == "" || c.nodeCacheGetter == nil {
+		return
+	}
+
+	node, ok := c.nodeCacheGetter.Get(pod.Spec.NodeName)
+	if !ok {
+		return
+	}
+
+	cidrs := []string{c.defaultCIDR}
+	if len(node.Spec.PodCIDRs) != 0 {
+		cidrs = node.Spec.PodCIDRs
+	} else if node.Spec.PodCIDR != "" {
+		cidrs = []string{node.Spec.PodCIDR}
+	}
+
+	for i, ip := range podStatusIPs(pod) {
+		if i >= len(cidrs) {
+			break
+		}
+		pool, err := c.ipPool(cidrs[i])
+		if err != nil {
+			logger := log.FromContext(ctx)
+			logger.Error("Failed to get ip pool",
+				"err", err,
+				"pod", log.KObj(pod),
+				"node", pod.Spec.NodeName,
+			)
+		} else {
+			pool.Use(ip, pod.UID)
 		}
 	}
 }
