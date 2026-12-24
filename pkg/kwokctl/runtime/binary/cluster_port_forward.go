@@ -29,7 +29,7 @@ import (
 )
 
 // PortForward expose the port of the component
-func (c *Cluster) PortForward(ctx context.Context, name string, portOrName string, hostPort uint32) (cancel func(), retErr error) {
+func (c *Cluster) PortForward(ctx context.Context, name string, portOrName string, hostPort uint32, addresses []string) (cancel func(), retErr error) {
 	targetPort, err := strconv.ParseUint(portOrName, 0, 0)
 	if err != nil {
 		component, err := c.GetComponent(ctx, name)
@@ -45,7 +45,7 @@ func (c *Cluster) PortForward(ctx context.Context, name string, portOrName strin
 		targetPort = uint64(port.Port)
 	}
 
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", hostPort))
+	listener, bound, skipped, err := utilsnet.Listen(ctx, addresses, hostPort)
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +56,7 @@ func (c *Cluster) PortForward(ctx context.Context, name string, portOrName strin
 	}()
 
 	logger := log.FromContext(ctx)
+	utilsnet.LogForwarding(ctx, bound, skipped, targetPort)
 	cancel = func() {
 		_ = listener.Close()
 	}
