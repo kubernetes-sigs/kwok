@@ -17,213 +17,169 @@ limitations under the License.
 package e2e
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	utilwait "k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-func waitDeleteResource(ctx context.Context, t *testing.T, kwokctlPath, name, resource string) error {
-	for {
-		data, err := exec.CommandContext(ctx, kwokctlPath, "--name", name, "kubectl", "get", "--no-headers", resource).Output()
-		if err != nil {
-			return err
-		}
-		if len(data) == 0 {
-			return nil
-		}
+const pollInterval = time.Second
 
-		got := bytes.Count(data, []byte{'\n'})
-
-		t.Logf("%s %d\n", resource, got)
-		time.Sleep(1 * time.Second)
-	}
+// stepLimits are the limits of one step. The step fails after timeout, and when more than gap
+// objects are waiting for more than tolerance polls (no gap check when gap is 0).
+type stepLimits struct {
+	timeout   time.Duration
+	gap       int
+	tolerance int
 }
 
-//nolint:govet
-func waitResource(ctx context.Context, t *testing.T, kwokctlPath, name, resource, reason string, want, gap, tolerance int, startFunc func() error) error {
-	watchCtx, cancel := context.WithCancel(ctx)
-	defer func() {
-		cancel()
-	}()
-	cmd := exec.CommandContext(watchCtx, kwokctlPath, "--name", name, "kubectl", "get", "--no-headers", "--watch", resource)
-	cmd.Stderr = os.Stderr
-	pr, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
+// counter lists a resource and returns how many objects match the step goal and how many exist.
+type counter func(ctx context.Context, r *resources.Resources) (got, total int, err error)
 
-	err = cmd.Start()
-	if err != nil {
-		return err
-	}
-
-	if startFunc != nil {
-		err = startFunc()
-		if err != nil {
-			return err
-		}
-		time.Sleep(1 * time.Second)
-	}
-
-	uniq := map[string]int{}
-	prev := 0
+func readyNodes(nodes []corev1.Node) int {
 	got := 0
-	var latestTime time.Time
-	reader := bufio.NewReader(pr)
-	for {
-		line, _, err := reader.ReadLine()
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				return err
-			}
-			t.Logf("EOF: %s %d => %d, %v\n", resource, got, want, latestTime)
-
-			cancel()
-
-			time.Sleep(1 * time.Second)
-
-			watchCtx, cancel = context.WithCancel(ctx)
-			cmd = exec.CommandContext(watchCtx, kwokctlPath, "--name", name, "kubectl", "get", "--no-headers", "--watch", resource)
-			cmd.Stderr = os.Stderr
-			pr, err = cmd.StdoutPipe()
-			if err != nil {
-				return err
-			}
-
-			err = cmd.Start()
-			if err != nil {
-				return err
-			}
-
-			reader = bufio.NewReader(pr)
-			continue
-		}
-
-		key := string(line[:bytes.IndexByte(line, byte(' '))])
-
-		_, ok := uniq[key]
-		if !ok {
-			uniq[key] = 0
-		}
-
-		if uniq[key] == 0 {
-			if bytes.Contains(line, []byte(reason)) {
-				uniq[key] = 1
+	for i := range nodes {
+		for _, cond := range nodes[i].Status.Conditions {
+			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
 				got++
-			}
-		}
-
-		if got == want {
-			t.Logf("%s %d, %v\n", resource, got, latestTime)
-			return nil
-		}
-
-		if time.Since(latestTime) < time.Second {
-			continue
-		}
-
-		latestTime = time.Now()
-
-		all := len(uniq)
-
-		t.Logf("%s %d/%d => %d, %v\n", resource, got, all, want, latestTime)
-		if prev != 0 && got == prev {
-			return fmt.Errorf("resource %s not changed", resource)
-		}
-		prev = got
-		if gap != 0 && got != 0 && (all-got) > gap {
-			if tolerance > 0 {
-				t.Logf("Error %s gap too large, actual: %d, expected: %d, retrying...\n", resource, all-got, gap)
-				tolerance--
-			} else {
-				t.Logf("Error %s gap too large, actual: %d, expected: %d\n", resource, all-got, gap)
-				return fmt.Errorf("gap too large for resource %s", resource)
+				break
 			}
 		}
 	}
+	return got
 }
 
-func scaleCreatePod(ctx context.Context, t *testing.T, kwokctlPath string, name string, size, gap, tolerance int) error {
-	nodeName := "fake-node-000000"
-	scaleCmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "scale", "pod", "fake-pod", "--replicas", strconv.Itoa(size), "--param", fmt.Sprintf(".nodeName=%q", nodeName))
-	scaleCmd.Stdout = os.Stderr
-	scaleCmd.Stderr = os.Stderr
-
-	if err := waitResource(ctx, t, kwokctlPath, name, "Pod", "Running", size, gap, tolerance, scaleCmd.Start); err != nil {
-		return fmt.Errorf("failed to wait for resource: %w", err)
+func runningPods(pods []corev1.Pod) int {
+	got := 0
+	for i := range pods {
+		if pods[i].Status.Phase == corev1.PodRunning {
+			got++
+		}
 	}
-	return nil
+	return got
 }
 
-func scaleDeletePod(ctx context.Context, t *testing.T, kwokctlPath string, name string, _ int) error {
-	scaleCmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "scale", "pod", "fake-pod", "--replicas", strconv.Itoa(0))
-	scaleCmd.Stdout = os.Stderr
-	scaleCmd.Stderr = os.Stderr
+func countReadyNodes(ctx context.Context, r *resources.Resources) (int, int, error) {
+	var list corev1.NodeList
+	if err := r.List(ctx, &list); err != nil {
+		return 0, 0, err
+	}
+	return readyNodes(list.Items), len(list.Items), nil
+}
 
-	err := scaleCmd.Start()
+func countRunningPods(ctx context.Context, r *resources.Resources) (int, int, error) {
+	var list corev1.PodList
+	if err := r.WithNamespace(metav1.NamespaceDefault).List(ctx, &list); err != nil {
+		return 0, 0, err
+	}
+	return runningPods(list.Items), len(list.Items), nil
+}
+
+// runStep starts the producer, then polls the cluster until exactly want objects match the goal,
+// and the producer has exited successfully. It logs the time the step took.
+func runStep(ctx context.Context, t *testing.T, cfg *envconf.Config, count counter, want int, limits stepLimits, producer *exec.Cmd) error {
+	restConfig := rest.CopyConfig(cfg.Client().RESTConfig())
+	restConfig.ContentType = runtime.ContentTypeProtobuf
+	restConfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
+	r, err := resources.New(restConfig)
 	if err != nil {
 		return err
 	}
 
-	if err := waitDeleteResource(ctx, t, kwokctlPath, name, "Pod"); err != nil {
-		return fmt.Errorf("failed to wait for resource: %w", err)
+	start := time.Now()
+	if err := producer.Start(); err != nil {
+		return err
 	}
+	producerDone := make(chan error, 1)
+	go func() {
+		producerDone <- producer.Wait()
+	}()
+	producerExited := false
+	var listErr error
+
+	err = utilwait.PollUntilContextCancel(ctx, pollInterval, true, func(ctx context.Context) (bool, error) {
+		if !producerExited {
+			select {
+			case err := <-producerDone:
+				if err != nil {
+					return false, fmt.Errorf("producer failed: %w", err)
+				}
+				producerExited = true
+			default:
+			}
+		}
+
+		got, total, err := count(ctx, r)
+		if err != nil {
+			listErr = err
+			t.Logf("list failed, retrying: %v", err)
+			return false, nil
+		}
+		listErr = nil
+		t.Logf("%d/%d => %d, %v", got, total, want, time.Since(start))
+		if limits.gap != 0 && got != 0 && total-got > limits.gap {
+			if limits.tolerance <= 0 {
+				return false, fmt.Errorf("gap too large, actual: %d, expected: %d", total-got, limits.gap)
+			}
+			t.Logf("gap too large, actual: %d, expected: %d, retrying...", total-got, limits.gap)
+			limits.tolerance--
+		}
+		return producerExited && got == want && total == want, nil
+	})
+	if err != nil {
+		return errors.Join(err, listErr)
+	}
+	t.Logf("took %v", time.Since(start))
 	return nil
 }
 
-func scaleCreateNode(ctx context.Context, t *testing.T, kwokctlPath string, name string, size, gap, tolerance int) error {
-	scaleCmd := exec.CommandContext(ctx, kwokctlPath, "--name", name, "scale", "node", "fake-node", "--replicas", strconv.Itoa(size))
-	scaleCmd.Stdout = os.Stderr
-	scaleCmd.Stderr = os.Stderr
+// benchStep returns an Assess function that runs one benchmark step within its limits.
+func benchStep(count counter, want int, limits stepLimits, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
+	return func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
+		ctx0, cancel := context.WithTimeout(ctx, limits.timeout)
+		defer cancel()
 
-	if err := waitResource(ctx, t, kwokctlPath, name, "Node", "Ready", size, gap, tolerance, scaleCmd.Start); err != nil {
-		return fmt.Errorf("failed to wait for resource: %w", err)
+		if err := runStep(ctx0, t, c, count, want, limits, newProducer(ctx0)); err != nil {
+			t.Fatal(err)
+		}
+		return ctx
 	}
-	return nil
+}
+
+func scaleCmd(ctx context.Context, kwokctlPath, name, kind, prefix string, replicas int, params ...string) *exec.Cmd {
+	args := []string{"--name", name, "scale", kind, prefix, "--replicas", strconv.Itoa(replicas)}
+	for _, p := range params {
+		args = append(args, "--param", p)
+	}
+	cmd := exec.CommandContext(ctx, kwokctlPath, args...)
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	return cmd
 }
 
 // CaseBenchmark defines a feature test suite for benchmarking the performance of a KWOK cluster.
 func CaseBenchmark(kwokctlPath, clusterName string) *features.FeatureBuilder {
 	return features.New("Benchmark Hack").
-		Assess("Create nodes", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			ctx0, cancel := context.WithTimeout(ctx, 60*time.Second)
-			defer cancel()
-
-			err := scaleCreateNode(ctx0, t, kwokctlPath, clusterName, 5000, 5, 5)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ctx
-		}).
-		Assess("Create pods", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			ctx0, cancel := context.WithTimeout(ctx, 60*time.Second)
-			defer cancel()
-
-			err := scaleCreatePod(ctx0, t, kwokctlPath, clusterName, 10000, 5, 5)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ctx
-		}).
-		Assess("Delete pods", func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-			ctx0, cancel := context.WithTimeout(ctx, 90*time.Second)
-			defer cancel()
-
-			err := scaleDeletePod(ctx0, t, kwokctlPath, clusterName, 10000)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ctx
-		})
+		Assess("Create nodes", benchStep(countReadyNodes, 5000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
+			return scaleCmd(ctx, kwokctlPath, clusterName, "node", "fake-node", 5000)
+		})).
+		Assess("Create pods", benchStep(countRunningPods, 10000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
+			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 10000, fmt.Sprintf(".nodeName=%q", "fake-node-000000"))
+		})).
+		Assess("Delete pods", benchStep(countRunningPods, 0, stepLimits{timeout: 90 * time.Second}, func(ctx context.Context) *exec.Cmd {
+			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 0)
+		}))
 }
