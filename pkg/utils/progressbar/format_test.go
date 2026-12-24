@@ -72,3 +72,22 @@ func Test_formatInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatBarMultibyteName(t *testing.T) {
+	const info = "a中文bc"
+	width := uint64(7)
+	for _, tt := range []struct {
+		current uint64
+		prefix  string
+		suffix  string
+	}{
+		{3, "a中", "文bc"},
+		{6, "a中文b", "c"},
+	} {
+		index := calculateSplitIndex(info, width, tt.current, width)
+		want := resetColor + negativeColor + tt.prefix + resetColor + tt.suffix
+		if got := formatBar(info, index); got != want {
+			t.Errorf("at column %d, got %q, want %q", tt.current, got, want)
+		}
+	}
+}

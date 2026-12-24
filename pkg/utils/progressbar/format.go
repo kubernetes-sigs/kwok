@@ -81,13 +81,13 @@ func calculateSplitIndex(info string, width uint64, current uint64, total uint64
 }
 
 func formatBar(info string, index uint64) string {
-	infoRunes := []rune(info)
+	// calculateSplitIndex returns a byte offset from ranging over info.
 	return strings.Join([]string{
 		resetColor,
 		negativeColor,
-		string(infoRunes[:index]),
+		info[:index],
 		resetColor,
-		string(infoRunes[index:]),
+		info[index:],
 	}, "")
 }
 
