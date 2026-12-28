@@ -8,9 +8,10 @@ More information about DRA can be found at [here](https://kubernetes.io/docs/con
 
 ## Setup Cluster
 
-Create a cluster with DRA feature enabled
+DRA is generally available and enabled by default since Kubernetes v1.34.
+
 ```bash
-kwokctl create cluster --kube-feature-gates="kube:DynamicResourceAllocation=true" --kube-runtime-config="resource.k8s.io/v1beta1=true"
+kwokctl create cluster
 ```
 
 ## Create Device Class
@@ -18,7 +19,7 @@ kwokctl create cluster --kube-feature-gates="kube:DynamicResourceAllocation=true
 Create a DeviceClass for GPU resources
 ```bash
 kubectl apply -f - <<EOF
-apiVersion: resource.k8s.io/v1beta1
+apiVersion: resource.k8s.io/v1
 kind: DeviceClass
 metadata:
   name: kwok.x-k8s.io
@@ -86,36 +87,35 @@ EOF
 Create a ResourceSlice representing a GPU device
 ```bash
 kubectl apply -f - <<EOF
-apiVersion: resource.k8s.io/v1beta1
+apiVersion: resource.k8s.io/v1
 kind: ResourceSlice
 metadata:
   name: kwok-node-0.internal-gpu.kwok.copc4l8
 spec:
   devices:
-  - basic:
-      attributes:
-        architecture:
-          string: Ada Lovelace
-        brand:
-          string: Kwok
-        cudaComputeCapability:
-          version: 8.9.0
-        cudaDriverVersion:
-          version: 12.9.0
-        driverVersion:
-          version: 575.57.8
-        index:
-          int: 0
-        minor:
-          int: 0
-        productName:
-          string: Kwok L4
-        type:
-          string: gpu
-      capacity:
-        memory:
-          value: 23034Mi
-    name: gpu-0
+  - name: gpu-0
+    attributes:
+      architecture:
+        string: Ada Lovelace
+      brand:
+        string: Kwok
+      cudaComputeCapability:
+        version: 8.9.0
+      cudaDriverVersion:
+        version: 12.9.0
+      driverVersion:
+        version: 575.57.8
+      index:
+        int: 0
+      minor:
+        int: 0
+      productName:
+        string: Kwok L4
+      type:
+        string: gpu
+    capacity:
+      memory:
+        value: 23034Mi
   driver: gpu.kwok.x-k8s
   nodeName: kwok-node-0
   pool:
@@ -129,7 +129,7 @@ EOF
 Create a ResourceClaimTemplate for requesting a single GPU
 ```bash
 kubectl apply -f - <<EOF
-apiVersion: resource.k8s.io/v1beta1
+apiVersion: resource.k8s.io/v1
 kind: ResourceClaimTemplate
 metadata:
   name: single-gpu
@@ -138,7 +138,8 @@ spec:
     devices:
       requests:
       - name: gpu
-        deviceClassName: kwok.x-k8s.io
+        exactly:
+          deviceClassName: kwok.x-k8s.io
 EOF
 ```
 

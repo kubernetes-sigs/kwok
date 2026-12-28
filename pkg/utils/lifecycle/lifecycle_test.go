@@ -19,6 +19,7 @@ package lifecycle_test
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,6 +128,57 @@ func TestLifecycleJitterDurationFrom(t *testing.T) {
 			}
 			if !ok || !slices.Equal(got, tt.want) {
 				t.Fatalf("DelayRangePossible() = %v, %v; want %v, true", got, ok, tt.want)
+			}
+		})
+	}
+}
+
+func TestLifecycleStageInitFailure(t *testing.T) {
+	stage := func(name string, expression internalversion.MatchExpression) *internalversion.Stage {
+		s := &internalversion.Stage{}
+		s.Name = name
+		s.Spec.Selector = &internalversion.StageSelector{
+			MatchExpressions: []internalversion.MatchExpression{expression},
+		}
+		return s
+	}
+	jq := func(key string) internalversion.MatchExpression {
+		return internalversion.MatchExpression{
+			JQ: &internalversion.SelectorJQ{Key: key, Operator: internalversion.SelectorOpDoesNotExist},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		invalid internalversion.MatchExpression
+	}{
+		{
+			name:    "jq",
+			invalid: jq("<invalid>"),
+		},
+		{
+			name:    "cel",
+			invalid: internalversion.MatchExpression{CEL: &internalversion.ExpressionCEL{Expression: "<invalid>"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lc, err := lifecycle.NewLifecycle([]*internalversion.Stage{
+				stage("valid-stage", jq(".metadata.deletionTimestamp")),
+				stage("invalid-stage", tt.invalid),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for i := range 3 {
+				got, err := lc.Match(t.Context(), &lifecycle.Event{Data: &corev1.Pod{}})
+				if err == nil {
+					t.Fatalf("event %d: got stage %v and no error, want an error", i, got)
+				}
+				if !strings.Contains(err.Error(), `"invalid-stage"`) {
+					t.Errorf("event %d: got error %q, want it to name the stage", i, err)
+				}
 			}
 		})
 	}

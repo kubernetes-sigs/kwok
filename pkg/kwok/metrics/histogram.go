@@ -124,7 +124,7 @@ func (h *histogram) Write(out *dto.Metric) error {
 	var sum float64
 	for _, le := range keys {
 		// cumulative count of previous buckets
-		for bucketsIndex < len(buckets) && le > *buckets[bucketsIndex].UpperBound {
+		for bucketsIndex+1 < len(buckets) && le > *buckets[bucketsIndex].UpperBound {
 			bucketsIndex++
 			buckets[bucketsIndex].CumulativeCount = new(*buckets[bucketsIndex].CumulativeCount + count)
 		}
@@ -136,6 +136,11 @@ func (h *histogram) Write(out *dto.Metric) error {
 		// cumulative count and sum
 		count += val
 		sum += le * float64(val)
+	}
+
+	// Carry the total through every remaining bucket, including +Inf.
+	for _, bucket := range buckets[bucketsIndex+1:] {
+		*bucket.CumulativeCount = count
 	}
 
 	his := &dto.Histogram{
