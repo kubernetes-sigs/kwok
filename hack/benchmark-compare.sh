@@ -41,9 +41,9 @@ function usage() {
 # so a wrong limit fails here and not after the runs.
 function add_case() {
   local spec="${1}"
-  local case_path best worst extra other
+  local case_path best worst other
 
-  IFS=: read -r case_path best worst extra <<<"${spec}"
+  IFS=: read -r case_path best worst _ <<<"${spec}"
   if [[ -z "${case_path}" ]]; then
     echo "Error: ${spec} has no case"
     usage
