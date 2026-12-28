@@ -17,13 +17,17 @@ limitations under the License.
 package net
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"sigs.k8s.io/kwok/pkg/log"
 )
 
 func TestListenLocalhost(t *testing.T) {
@@ -149,6 +153,56 @@ func TestListenLocalhostReportsSkippedAddress(t *testing.T) {
 		t.Fatalf("bound = %v", bound)
 	}
 	mustDial(t, net.JoinHostPort("::1", strconv.FormatUint(uint64(port), 10)))
+}
+
+func TestLogForwardingIgnoresMissingAddress(t *testing.T) {
+	var buf bytes.Buffer
+	ctx := log.NewContext(context.Background(), log.NewLogger(&buf, log.LevelInfo))
+	skipped := fmt.Errorf("unable to create listener: Error %w", &net.OpError{
+		Op:  "listen",
+		Net: "tcp6",
+		Err: syscall.EADDRNOTAVAIL,
+	})
+	LogForwarding(ctx, []string{"127.0.0.1:8080"}, []error{skipped}, 10247)
+	got := buf.String()
+	if strings.Contains(got, "skipping") {
+		t.Fatalf("logged a missing address: %s", got)
+	}
+	if !strings.Contains(got, "Forwarding from 127.0.0.1:8080 -> 10247") {
+		t.Fatalf("log = %s", got)
+	}
+}
+
+func TestLogForwardingWarnsWhenAddressInUse(t *testing.T) {
+	var buf bytes.Buffer
+	ctx := log.NewContext(context.Background(), log.NewLogger(&buf, log.LevelInfo))
+	skipped := fmt.Errorf("unable to create listener: Error %w", &net.OpError{
+		Op:  "listen",
+		Net: "tcp4",
+		Err: syscall.EADDRINUSE,
+	})
+	LogForwarding(ctx, []string{"[::1]:8080"}, []error{skipped}, 10247)
+	if !strings.Contains(buf.String(), "skipping listen address") {
+		t.Fatalf("log = %s", buf.String())
+	}
+}
+
+func TestListenAddressMissing(t *testing.T) {
+	missing := []error{
+		syscall.EADDRNOTAVAIL,
+		syscall.EAFNOSUPPORT,
+		syscall.EPROTONOSUPPORT,
+		syscall.Errno(10047),
+		fmt.Errorf("unable to create listener: Error %w", &net.OpError{Err: syscall.EAFNOSUPPORT}),
+	}
+	for _, err := range missing {
+		if !listenAddressMissing(err) {
+			t.Errorf("listenAddressMissing(%v) = false", err)
+		}
+	}
+	if listenAddressMissing(syscall.EADDRINUSE) {
+		t.Fatal("address in use was treated as a missing address")
+	}
 }
 
 func freePort(t *testing.T) uint32 {

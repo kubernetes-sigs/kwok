@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"sigs.k8s.io/kwok/pkg/log"
 )
@@ -107,17 +108,42 @@ func Listen(ctx context.Context, addresses []string, port uint32) (net.Listener,
 	return ln, bound, listenErrs, nil
 }
 
-// LogForwarding logs each bound address, and any address that was skipped, the way kubectl port-forward does.
+// LogForwarding logs each bound address the way kubectl port-forward does.
+// A skipped localhost address is logged too, unless the host has no such
+// address. ::1 fails that way on a machine without IPv6, and kubectl stays quiet.
 func LogForwarding(ctx context.Context, bound []string, skipped []error, targetPort uint64) {
 	logger := log.FromContext(ctx)
 	for _, address := range bound {
 		logger.Info(fmt.Sprintf("Forwarding from %s -> %d", address, targetPort))
 	}
 	for _, err := range skipped {
+		if listenAddressMissing(err) {
+			continue
+		}
 		logger.Warn("skipping listen address",
 			"err", err,
 		)
 	}
+}
+
+// listenAddressMissing reports a bind that failed because the address is not
+// on this host, such as ::1 when IPv6 is disabled.
+func listenAddressMissing(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	switch errno {
+	case syscall.EADDRNOTAVAIL, syscall.EAFNOSUPPORT, syscall.EPROTONOSUPPORT:
+		return true
+	}
+	// Windows returns the socket error itself. These are WSAEPROTONOSUPPORT,
+	// WSAEAFNOSUPPORT and WSAEADDRNOTAVAIL.
+	switch uint(errno) {
+	case 10043, 10047, 10049:
+		return true
+	}
+	return false
 }
 
 func closeListeners(listeners []net.Listener) {
