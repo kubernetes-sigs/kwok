@@ -203,6 +203,7 @@ func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt tar
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
+	ticked := false
 	closest := -1
 	lastProgress := start
 	for {
@@ -215,17 +216,8 @@ func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt tar
 		if producerExited && distance == 0 {
 			return time.Since(start), nil
 		}
-
-		select {
-		case <-ctx.Done():
-			return time.Since(start), fmt.Errorf("%d/%d => %d: %w", got, total, want, ctx.Err())
-		case err := <-producerDone:
-			if err != nil {
-				return time.Since(start), fmt.Errorf("producer failed: %w", err)
-			}
-			producerExited = true
-		case <-tr.changed:
-		case <-ticker.C:
+		if ticked {
+			ticked = false
 			t.Logf("%d/%d => %d, %v", got, total, want, time.Since(start))
 			if limits.gap != 0 && got != 0 && total-got > limits.gap {
 				if limits.tolerance <= 0 {
@@ -237,6 +229,22 @@ func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt tar
 			if distance != 0 && time.Since(lastProgress) >= stallWindow {
 				return time.Since(start), fmt.Errorf("stalled at %d/%d => %d, no progress for %v", got, total, want, time.Since(lastProgress).Round(time.Second))
 			}
+		}
+
+		select {
+		case <-ctx.Done():
+			if !producerExited {
+				return time.Since(start), fmt.Errorf("%d/%d => %d, the producer is still running: %w", got, total, want, ctx.Err())
+			}
+			return time.Since(start), fmt.Errorf("%d/%d => %d: %w", got, total, want, ctx.Err())
+		case err := <-producerDone:
+			if err != nil {
+				return time.Since(start), fmt.Errorf("producer failed: %w", err)
+			}
+			producerExited = true
+		case <-tr.changed:
+		case <-ticker.C:
+			ticked = true
 		}
 	}
 }

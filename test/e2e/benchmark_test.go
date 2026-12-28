@@ -289,13 +289,13 @@ func TestRunStepFailsOnAStall(t *testing.T) {
 
 func TestRunStepKeepsGoingWhileItGetsCloser(t *testing.T) {
 	oldPoll, oldStall := pollInterval, stallWindow
-	pollInterval, stallWindow = 10*time.Millisecond, 600*time.Millisecond
+	pollInterval, stallWindow = 10*time.Millisecond, time.Second
 	t.Cleanup(func() { pollInterval, stallWindow = oldPoll, oldStall })
 
 	// The step takes longer than the stall window, but a Node becomes ready before each window ends.
 	s := startNodeStep(t, 4)
 	for i := range 4 {
-		time.Sleep(250 * time.Millisecond)
+		time.Sleep(400 * time.Millisecond)
 		s.watcher.Add(testNode("n"+strconv.Itoa(i), corev1.ConditionTrue))
 	}
 	s.producer.exit <- nil
