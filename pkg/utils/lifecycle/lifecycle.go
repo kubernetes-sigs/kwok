@@ -205,9 +205,23 @@ func NewStage(s *internalversion.Stage) *Stage {
 }
 
 func (s *Stage) init(event *Event) error {
+	if s.initErr != nil {
+		return s.initErr
+	}
 	if s.env != nil {
 		return nil
 	}
+	if err := s.build(event); err != nil {
+		*s = Stage{
+			name:    s.name,
+			config:  s.config,
+			initErr: fmt.Errorf("failed to initialize stage %q: %w", s.name, err),
+		}
+	}
+	return s.initErr
+}
+
+func (s *Stage) build(event *Event) error {
 	types := slices.Clone(cel.DefaultTypes)
 	conversions := slices.Clone(cel.DefaultConversions)
 	funcs := maps.Clone(cel.DefaultFuncs)
@@ -322,7 +336,8 @@ type Stage struct {
 
 	config *internalversion.Stage
 
-	env *cel.Environment
+	env     *cel.Environment
+	initErr error
 }
 
 // Event represents a lifecycle event that can be matched against stage conditions
