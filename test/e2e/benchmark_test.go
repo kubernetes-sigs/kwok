@@ -135,7 +135,7 @@ type fakeStep struct {
 }
 
 // newFakeStep prepares a step on a fake cluster whose list has the objects and whose watch is the watcher of the step.
-func newFakeStep(t *testing.T, timeout time.Duration, resource string, tgt target, want int, limits stepLimits, objects ...runtime.Object) *fakeStep {
+func newFakeStep(t *testing.T, timeout time.Duration, resource string, tgt target, want int, objects ...runtime.Object) *fakeStep {
 	t.Helper()
 	cs := fake.NewClientset(objects...)
 	s := &fakeStep{t: t, watcher: watch.NewRaceFreeFake(), producer: newFakeProducer(), result: make(chan stepResult, 1)}
@@ -145,7 +145,7 @@ func newFakeStep(t *testing.T, timeout time.Duration, resource string, tgt targe
 	t.Cleanup(cancel)
 	s.run = func() {
 		go func() {
-			elapsed, err := runStep(ctx, t, cs, tgt, want, limits, func(context.Context) producer { return s.producer })
+			elapsed, err := runStep(ctx, t, cs, tgt, want, func(context.Context) producer { return s.producer })
 			s.result <- stepResult{elapsed, err}
 		}()
 	}
@@ -153,16 +153,16 @@ func newFakeStep(t *testing.T, timeout time.Duration, resource string, tgt targe
 }
 
 // startStep runs the step at once.
-func startStep(t *testing.T, timeout time.Duration, resource string, tgt target, want int, limits stepLimits, objects ...runtime.Object) *fakeStep {
+func startStep(t *testing.T, timeout time.Duration, resource string, tgt target, want int, objects ...runtime.Object) *fakeStep {
 	t.Helper()
-	s := newFakeStep(t, timeout, resource, tgt, want, limits, objects...)
+	s := newFakeStep(t, timeout, resource, tgt, want, objects...)
 	s.run()
 	return s
 }
 
 func startNodeStep(t *testing.T, want int) *fakeStep {
 	t.Helper()
-	return startStep(t, 10*time.Second, "nodes", nodeTarget, want, stepLimits{})
+	return startStep(t, 10*time.Second, "nodes", nodeTarget, want)
 }
 
 // finish waits for the result of the step.
@@ -260,7 +260,7 @@ func TestRunStepFailsWhenTheProducerFails(t *testing.T) {
 }
 
 func TestRunStepFailsWhenTheProducerDoesNotStart(t *testing.T) {
-	s := newFakeStep(t, 10*time.Second, "nodes", nodeTarget, 1, stepLimits{})
+	s := newFakeStep(t, 10*time.Second, "nodes", nodeTarget, 1)
 	s.producer.startErr = errors.New("no such command")
 	s.run()
 
@@ -332,7 +332,7 @@ func TestRunStepOscillationIsNotProgress(t *testing.T) {
 }
 
 func TestRunStepReportsTheCountAtTheTimeout(t *testing.T) {
-	s := startStep(t, 300*time.Millisecond, "nodes", nodeTarget, 5, stepLimits{})
+	s := startStep(t, 300*time.Millisecond, "nodes", nodeTarget, 5)
 	s.watcher.Add(testNode("n1", corev1.ConditionTrue))
 	s.watcher.Add(testNode("n2", corev1.ConditionFalse))
 
@@ -342,25 +342,10 @@ func TestRunStepReportsTheCountAtTheTimeout(t *testing.T) {
 	}
 }
 
-func TestRunStepFailsOnAGapThatStays(t *testing.T) {
-	oldPoll := pollInterval
-	pollInterval = 10 * time.Millisecond
-	t.Cleanup(func() { pollInterval = oldPoll })
-
-	s := startStep(t, 10*time.Second, "nodes", nodeTarget, 5, stepLimits{gap: 1, tolerance: 2})
-	s.watcher.Add(testNode("n1", corev1.ConditionTrue))
-	s.watcher.Add(testNode("n2", corev1.ConditionFalse))
-	s.watcher.Add(testNode("n3", corev1.ConditionFalse))
-
-	if r := s.finish(); r.err == nil || !strings.Contains(r.err.Error(), "gap too large, actual: 2, expected: 1") {
-		t.Fatalf("the error is %v, want the gap", r.err)
-	}
-}
-
 func TestRunStepStartsFromTheObjectsThatExist(t *testing.T) {
 	// A delete step starts with the Pods in the list. It ends when the last one is deleted, and the
 	// Pods that are not running, or not ready, are counted as existing.
-	s := startStep(t, 10*time.Second, "pods", podTarget, 0, stepLimits{},
+	s := startStep(t, 10*time.Second, "pods", podTarget, 0,
 		testPod("p1", corev1.PodRunning), testPod("p2", corev1.PodPending))
 	s.producer.exit <- nil
 	s.stillRunning("two Pods still exist")
@@ -373,7 +358,7 @@ func TestRunStepStartsFromTheObjectsThatExist(t *testing.T) {
 }
 
 func TestRunStepEndsWhenThereIsNothingToDelete(t *testing.T) {
-	s := startStep(t, 10*time.Second, "pods", podTarget, 0, stepLimits{})
+	s := startStep(t, 10*time.Second, "pods", podTarget, 0)
 	s.producer.exit <- nil
 	s.mustSucceed()
 }

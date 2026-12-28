@@ -35,22 +35,20 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
+
+	utilspath "sigs.k8s.io/kwok/pkg/utils/path"
+	"sigs.k8s.io/kwok/test/e2e/benchcmp"
 )
 
+// stepTimeout only catches a hang. The time of a step is compared with the base revision.
+const stepTimeout = 5 * time.Minute
+
 var (
-	// pollInterval is how often a step logs its count and checks its limits.
+	// pollInterval is how often a step logs its count.
 	pollInterval = time.Second
 	// stallWindow is how long a step may go without getting closer to its goal.
 	stallWindow = 10 * time.Second
 )
-
-// stepLimits are the limits of one step. The step fails after timeout, and when more than gap
-// objects are waiting for more than tolerance polls (no gap check when gap is 0).
-type stepLimits struct {
-	timeout   time.Duration
-	gap       int
-	tolerance int
-}
 
 // producer is the command that creates or deletes the objects of a step.
 type producer interface {
@@ -174,7 +172,7 @@ func abs(n int) int {
 // ready, no other object exists and the producer has exited successfully, and it returns the time
 // that took. It fails when the producer fails, when the count has not got closer to want for
 // stallWindow, or when ctx ends.
-func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt target, want int, limits stepLimits, newProducer func(ctx context.Context) producer) (time.Duration, error) {
+func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt target, want int, newProducer func(ctx context.Context) producer) (time.Duration, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -219,13 +217,6 @@ func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt tar
 		if ticked {
 			ticked = false
 			t.Logf("%d/%d => %d, %v", got, total, want, time.Since(start))
-			if limits.gap != 0 && got != 0 && total-got > limits.gap {
-				if limits.tolerance <= 0 {
-					return time.Since(start), fmt.Errorf("gap too large, actual: %d, expected: %d", total-got, limits.gap)
-				}
-				t.Logf("gap too large, actual: %d, expected: %d, retrying...", total-got, limits.gap)
-				limits.tolerance--
-			}
 			if distance != 0 && time.Since(lastProgress) >= stallWindow {
 				return time.Since(start), fmt.Errorf("stalled at %d/%d => %d, no progress for %v", got, total, want, time.Since(lastProgress).Round(time.Second))
 			}
@@ -249,21 +240,26 @@ func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt tar
 	}
 }
 
-// benchStep returns an Assess function that runs one benchmark step within its limits.
-func benchStep(tgt target, want int, limits stepLimits, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
+// benchStep returns an Assess function that runs one benchmark step and records its result.
+func benchStep(tgt target, want int, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
 	return func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
-		ctx0, cancel := context.WithTimeout(ctx, limits.timeout)
+		ctx0, cancel := context.WithTimeout(ctx, stepTimeout)
 		defer cancel()
 
-		restConfig := rest.CopyConfig(c.Client().RESTConfig())
-		restConfig.ContentType = runtime.ContentTypeProtobuf
-		restConfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
-		cs, err := kubernetes.NewForConfig(restConfig)
-		if err != nil {
-			t.Fatal(err)
+		elapsed, err := func() (time.Duration, error) {
+			restConfig := rest.CopyConfig(c.Client().RESTConfig())
+			restConfig.ContentType = runtime.ContentTypeProtobuf
+			restConfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
+			cs, err := kubernetes.NewForConfig(restConfig)
+			if err != nil {
+				return 0, err
+			}
+			return runStep(ctx0, t, cs, tgt, want, func(ctx context.Context) producer { return newProducer(ctx) })
+		}()
+		result := benchcmp.Result{Step: utilspath.Base(t.Name()), Seconds: elapsed.Seconds(), OK: err == nil}
+		if recordErr := benchcmp.Append(os.Getenv(benchcmp.ResultFileEnv), result); recordErr != nil {
+			t.Logf("failed to record the result: %v", recordErr)
 		}
-
-		elapsed, err := runStep(ctx0, t, cs, tgt, want, limits, func(ctx context.Context) producer { return newProducer(ctx) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,16 +279,31 @@ func scaleCmd(ctx context.Context, kwokctlPath, name, kind, prefix string, repli
 	return cmd
 }
 
+// The number of Nodes and Pods that the benchmark creates.
+const (
+	benchNodes = 5000
+	benchPods  = 10000
+)
+
+// benchmarkCase defines the steps of the benchmark. The cases differ in the commands that create and delete the objects.
+func benchmarkCase(createNodes, createPods, deletePods func(ctx context.Context) *exec.Cmd) *features.FeatureBuilder {
+	return features.New("Benchmark Hack").
+		Assess("Create nodes", benchStep(nodeTarget, benchNodes, createNodes)).
+		Assess("Create pods", benchStep(podTarget, benchPods, createPods)).
+		Assess("Delete pods", benchStep(podTarget, 0, deletePods))
+}
+
 // CaseBenchmark defines a feature test suite for benchmarking the performance of a KWOK cluster.
 func CaseBenchmark(kwokctlPath, clusterName string) *features.FeatureBuilder {
-	return features.New("Benchmark Hack").
-		Assess("Create nodes", benchStep(nodeTarget, 5000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
-			return scaleCmd(ctx, kwokctlPath, clusterName, "node", "fake-node", 5000)
-		})).
-		Assess("Create pods", benchStep(podTarget, 10000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
-			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 10000, fmt.Sprintf(".nodeName=%q", "fake-node-000000"))
-		})).
-		Assess("Delete pods", benchStep(podTarget, 0, stepLimits{timeout: 90 * time.Second}, func(ctx context.Context) *exec.Cmd {
+	return benchmarkCase(
+		func(ctx context.Context) *exec.Cmd {
+			return scaleCmd(ctx, kwokctlPath, clusterName, "node", "fake-node", benchNodes)
+		},
+		func(ctx context.Context) *exec.Cmd {
+			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", benchPods, fmt.Sprintf(".nodeName=%q", "fake-node-000000"))
+		},
+		func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 0)
-		}))
+		},
+	)
 }

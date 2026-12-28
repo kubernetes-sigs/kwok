@@ -19,7 +19,6 @@ package benchmark_hack_test
 
 import (
 	"os"
-	"runtime"
 	"testing"
 
 	"sigs.k8s.io/e2e-framework/pkg/env"
@@ -38,8 +37,8 @@ var (
 	rootDir     = path.Join(pwd, "../../../..")
 	logsDir     = path.Join(rootDir, "logs")
 	clusterName = envconf.RandomName("kwok-e2e-benchmark-hack", 30)
-	kwokPath    = path.Join(rootDir, "bin", runtime.GOOS, runtime.GOARCH, "kwok"+helper.BinSuffix)
-	kwokctlPath = path.Join(rootDir, "bin", runtime.GOOS, runtime.GOARCH, "kwokctl"+helper.BinSuffix)
+	kwokPath    = helper.BinaryPath(rootDir, "kwok")
+	kwokctlPath = helper.BinaryPath(rootDir, "kwokctl")
 	baseArgs    = []string{
 		"--kwok-controller-binary=" + kwokPath,
 		"--runtime=" + runtimeEnv,
@@ -60,8 +59,8 @@ func TestMain(m *testing.M) {
 		WithName(clusterName).
 		WithPath(kwokctlPath)
 	testEnv.Setup(
-		helper.BuildKwokBinary(rootDir),
-		helper.BuildKwokctlBinary(rootDir),
+		helper.UnlessPrebuilt(helper.BuildKwokBinary(rootDir)),
+		helper.UnlessPrebuilt(helper.BuildKwokctlBinary(rootDir)),
 		helper.CreateCluster(k, baseArgs...),
 	)
 	testEnv.Finish(
