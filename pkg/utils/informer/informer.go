@@ -173,11 +173,11 @@ func newCacheInformer[T runtime.Object](ctx context.Context, listWatch cache.Lis
 
 	listWatcher := &cache.ListWatch{
 		ListWithContextFunc: func(_ context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-			opt.setup(&opts)
+			opt.setupSelectors(&opts)
 			return listWatch.ListWithContext(ctx, opts)
 		},
 		WatchFuncWithContext: func(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-			opt.setup(&opts)
+			opt.setupSelectors(&opts)
 			return listWatch.WatchWithContext(ctx, opts)
 		},
 	}
@@ -207,11 +207,11 @@ func newDummyInformer[T runtime.Object](ctx context.Context, listWatch cache.Lis
 	var t T
 	listWatcher := &cache.ListWatch{
 		ListWithContextFunc: func(_ context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-			opt.setup(&opts)
+			opt.setupSelectors(&opts)
 			return listWatch.ListWithContext(ctx, opts)
 		},
 		WatchFuncWithContext: func(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-			opt.setup(&opts)
+			opt.setupSelectors(&opts)
 			return listWatch.WatchWithContext(ctx, opts)
 		},
 	}
