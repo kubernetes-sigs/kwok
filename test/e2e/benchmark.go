@@ -18,25 +18,31 @@ package e2e
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	utilwait "k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
-	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
+	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-const pollInterval = time.Second
+var (
+	// pollInterval is how often a step logs its count and checks its limits.
+	pollInterval = time.Second
+	// stallWindow is how long a step may go without getting closer to its goal.
+	stallWindow = 10 * time.Second
+)
 
 // stepLimits are the limits of one step. The step fails after timeout, and when more than gap
 // objects are waiting for more than tolerance polls (no gap check when gap is 0).
@@ -46,115 +52,214 @@ type stepLimits struct {
 	tolerance int
 }
 
-// counter lists a resource and returns how many objects match the step goal and how many exist.
-type counter func(ctx context.Context, r *resources.Resources) (got, total int, err error)
+// producer is the command that creates or deletes the objects of a step.
+type producer interface {
+	Start() error
+	Wait() error
+}
 
-func readyNodes(nodes []corev1.Node) int {
-	got := 0
-	for i := range nodes {
-		for _, cond := range nodes[i].Status.Conditions {
-			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
-				got++
-				break
+// tracker counts the objects that are ready and the objects that exist.
+type tracker struct {
+	mu      sync.Mutex
+	ready   map[string]bool
+	got     int
+	changed chan struct{}
+}
+
+func newTracker() *tracker {
+	return &tracker{ready: map[string]bool{}, changed: make(chan struct{}, 1)}
+}
+
+func (tr *tracker) set(key string, ready bool) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.ready[key] {
+		tr.got--
+	}
+	tr.ready[key] = ready
+	if ready {
+		tr.got++
+	}
+	tr.notify()
+}
+
+func (tr *tracker) remove(key string) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if tr.ready[key] {
+		tr.got--
+	}
+	delete(tr.ready, key)
+	tr.notify()
+}
+
+func (tr *tracker) notify() {
+	select {
+	case tr.changed <- struct{}{}:
+	default:
+	}
+}
+
+// counts returns how many objects are ready and how many exist.
+func (tr *tracker) counts() (got, total int) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.got, len(tr.ready)
+}
+
+func (tr *tracker) handler(ready func(obj any) bool) cache.ResourceEventHandler {
+	update := func(obj any) {
+		if key, err := cache.MetaNamespaceKeyFunc(obj); err == nil {
+			tr.set(key, ready(obj))
+		}
+	}
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc:    update,
+		UpdateFunc: func(_, obj any) { update(obj) },
+		DeleteFunc: func(obj any) {
+			if key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
+				tr.remove(key)
 			}
+		},
+	}
+}
+
+// target is the kind of object that a step counts and what makes one ready.
+type target struct {
+	newInformer func(cs kubernetes.Interface) cache.SharedIndexInformer
+	ready       func(obj any) bool
+}
+
+func nodeReady(node *corev1.Node) bool {
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady {
+			return cond.Status == corev1.ConditionTrue
 		}
 	}
-	return got
+	return false
 }
 
-func runningPods(pods []corev1.Pod) int {
-	got := 0
-	for i := range pods {
-		if pods[i].Status.Phase == corev1.PodRunning {
-			got++
-		}
+func podRunning(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodRunning
+}
+
+var nodeTarget = target{
+	newInformer: func(cs kubernetes.Interface) cache.SharedIndexInformer {
+		return informers.NewSharedInformerFactory(cs, 0).Core().V1().Nodes().Informer()
+	},
+	ready: func(obj any) bool {
+		node, ok := obj.(*corev1.Node)
+		return ok && nodeReady(node)
+	},
+}
+
+var podTarget = target{
+	newInformer: func(cs kubernetes.Interface) cache.SharedIndexInformer {
+		return informers.NewSharedInformerFactoryWithOptions(cs, 0, informers.WithNamespace(metav1.NamespaceDefault)).Core().V1().Pods().Informer()
+	},
+	ready: func(obj any) bool {
+		pod, ok := obj.(*corev1.Pod)
+		return ok && podRunning(pod)
+	},
+}
+
+func abs(n int) int {
+	if n < 0 {
+		return -n
 	}
-	return got
+	return n
 }
 
-func countReadyNodes(ctx context.Context, r *resources.Resources) (int, int, error) {
-	var list corev1.NodeList
-	if err := r.List(ctx, &list); err != nil {
-		return 0, 0, err
-	}
-	return readyNodes(list.Items), len(list.Items), nil
-}
+// runStep watches the objects, then starts the producer. It returns when exactly want objects are
+// ready, no other object exists and the producer has exited successfully, and it returns the time
+// that took. It fails when the producer fails, when the count has not got closer to want for
+// stallWindow, or when ctx ends.
+func runStep(ctx context.Context, t *testing.T, cs kubernetes.Interface, tgt target, want int, limits stepLimits, newProducer func(ctx context.Context) producer) (time.Duration, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-func countRunningPods(ctx context.Context, r *resources.Resources) (int, int, error) {
-	var list corev1.PodList
-	if err := r.WithNamespace(metav1.NamespaceDefault).List(ctx, &list); err != nil {
-		return 0, 0, err
-	}
-	return runningPods(list.Items), len(list.Items), nil
-}
-
-// runStep starts the producer, then polls the cluster until exactly want objects match the goal,
-// and the producer has exited successfully. It logs the time the step took.
-func runStep(ctx context.Context, t *testing.T, cfg *envconf.Config, count counter, want int, limits stepLimits, producer *exec.Cmd) error {
-	restConfig := rest.CopyConfig(cfg.Client().RESTConfig())
-	restConfig.ContentType = runtime.ContentTypeProtobuf
-	restConfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
-	r, err := resources.New(restConfig)
+	tr := newTracker()
+	informer := tgt.newInformer(cs)
+	registration, err := informer.AddEventHandler(tr.handler(tgt.ready))
 	if err != nil {
-		return err
+		return 0, err
+	}
+	go informer.RunWithContext(ctx)
+	if !cache.WaitForCacheSync(ctx.Done(), registration.HasSynced) {
+		return 0, fmt.Errorf("the objects were not listed: %w", ctx.Err())
 	}
 
+	prod := newProducer(ctx)
 	start := time.Now()
-	if err := producer.Start(); err != nil {
-		return err
+	if err := prod.Start(); err != nil {
+		return 0, err
 	}
 	producerDone := make(chan error, 1)
 	go func() {
-		producerDone <- producer.Wait()
+		producerDone <- prod.Wait()
 	}()
 	producerExited := false
-	var listErr error
 
-	err = utilwait.PollUntilContextCancel(ctx, pollInterval, true, func(ctx context.Context) (bool, error) {
-		if !producerExited {
-			select {
-			case err := <-producerDone:
-				if err != nil {
-					return false, fmt.Errorf("producer failed: %w", err)
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	closest := -1
+	lastProgress := start
+	for {
+		got, total := tr.counts()
+		distance := abs(want-got) + abs(want-total)
+		if closest < 0 || distance < closest {
+			closest = distance
+			lastProgress = time.Now()
+		}
+		if producerExited && distance == 0 {
+			return time.Since(start), nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return time.Since(start), fmt.Errorf("%d/%d => %d: %w", got, total, want, ctx.Err())
+		case err := <-producerDone:
+			if err != nil {
+				return time.Since(start), fmt.Errorf("producer failed: %w", err)
+			}
+			producerExited = true
+		case <-tr.changed:
+		case <-ticker.C:
+			t.Logf("%d/%d => %d, %v", got, total, want, time.Since(start))
+			if limits.gap != 0 && got != 0 && total-got > limits.gap {
+				if limits.tolerance <= 0 {
+					return time.Since(start), fmt.Errorf("gap too large, actual: %d, expected: %d", total-got, limits.gap)
 				}
-				producerExited = true
-			default:
+				t.Logf("gap too large, actual: %d, expected: %d, retrying...", total-got, limits.gap)
+				limits.tolerance--
+			}
+			if distance != 0 && time.Since(lastProgress) >= stallWindow {
+				return time.Since(start), fmt.Errorf("stalled at %d/%d => %d, no progress for %v", got, total, want, time.Since(lastProgress).Round(time.Second))
 			}
 		}
-
-		got, total, err := count(ctx, r)
-		if err != nil {
-			listErr = err
-			t.Logf("list failed, retrying: %v", err)
-			return false, nil
-		}
-		listErr = nil
-		t.Logf("%d/%d => %d, %v", got, total, want, time.Since(start))
-		if limits.gap != 0 && got != 0 && total-got > limits.gap {
-			if limits.tolerance <= 0 {
-				return false, fmt.Errorf("gap too large, actual: %d, expected: %d", total-got, limits.gap)
-			}
-			t.Logf("gap too large, actual: %d, expected: %d, retrying...", total-got, limits.gap)
-			limits.tolerance--
-		}
-		return producerExited && got == want && total == want, nil
-	})
-	if err != nil {
-		return errors.Join(err, listErr)
 	}
-	t.Logf("took %v", time.Since(start))
-	return nil
 }
 
 // benchStep returns an Assess function that runs one benchmark step within its limits.
-func benchStep(count counter, want int, limits stepLimits, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
+func benchStep(tgt target, want int, limits stepLimits, newProducer func(ctx context.Context) *exec.Cmd) features.Func {
 	return func(ctx context.Context, t *testing.T, c *envconf.Config) context.Context {
 		ctx0, cancel := context.WithTimeout(ctx, limits.timeout)
 		defer cancel()
 
-		if err := runStep(ctx0, t, c, count, want, limits, newProducer(ctx0)); err != nil {
+		restConfig := rest.CopyConfig(c.Client().RESTConfig())
+		restConfig.ContentType = runtime.ContentTypeProtobuf
+		restConfig.AcceptContentTypes = runtime.ContentTypeProtobuf + "," + runtime.ContentTypeJSON
+		cs, err := kubernetes.NewForConfig(restConfig)
+		if err != nil {
 			t.Fatal(err)
 		}
+
+		elapsed, err := runStep(ctx0, t, cs, tgt, want, limits, func(ctx context.Context) producer { return newProducer(ctx) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("took %v", elapsed)
 		return ctx
 	}
 }
@@ -173,13 +278,13 @@ func scaleCmd(ctx context.Context, kwokctlPath, name, kind, prefix string, repli
 // CaseBenchmark defines a feature test suite for benchmarking the performance of a KWOK cluster.
 func CaseBenchmark(kwokctlPath, clusterName string) *features.FeatureBuilder {
 	return features.New("Benchmark Hack").
-		Assess("Create nodes", benchStep(countReadyNodes, 5000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
+		Assess("Create nodes", benchStep(nodeTarget, 5000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "node", "fake-node", 5000)
 		})).
-		Assess("Create pods", benchStep(countRunningPods, 10000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
+		Assess("Create pods", benchStep(podTarget, 10000, stepLimits{60 * time.Second, 5, 5}, func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 10000, fmt.Sprintf(".nodeName=%q", "fake-node-000000"))
 		})).
-		Assess("Delete pods", benchStep(countRunningPods, 0, stepLimits{timeout: 90 * time.Second}, func(ctx context.Context) *exec.Cmd {
+		Assess("Delete pods", benchStep(podTarget, 0, stepLimits{timeout: 90 * time.Second}, func(ctx context.Context) *exec.Cmd {
 			return scaleCmd(ctx, kwokctlPath, clusterName, "pod", "fake-pod", 0)
 		}))
 }
