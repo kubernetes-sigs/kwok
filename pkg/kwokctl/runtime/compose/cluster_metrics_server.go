@@ -22,6 +22,7 @@ import (
 
 	"sigs.k8s.io/kwok/pkg/consts"
 	"sigs.k8s.io/kwok/pkg/kwokctl/components"
+	utilsnet "sigs.k8s.io/kwok/pkg/utils/net"
 )
 
 func (c *Cluster) addMetricsServer(ctx context.Context, env *env) (err error) {
@@ -60,7 +61,7 @@ func (c *Cluster) addMetricsServer(ctx context.Context, env *env) (err error) {
 		Image:          conf.MetricsServerImage,
 		RawManifests:   rawManifests,
 		Version:        metricsServerVersion,
-		BindAddress:    conf.BindAddress,
+		BindAddress:    utilsnet.PublicAddress,
 		Port:           conf.MetricsServerPort,
 		CaCertPath:     env.caCertPath,
 		AdminCertPath:  env.adminCertPath,

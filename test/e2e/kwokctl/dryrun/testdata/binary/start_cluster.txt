@@ -4,11 +4,11 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --auto-compaction-retention=1 \
   --quota-backend-bytes=8589934592 \
   --data-dir=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/etcd \
-  --initial-advertise-peer-urls=http://0.0.0.0:32766 \
-  --listen-peer-urls=http://0.0.0.0:32766 \
-  --advertise-client-urls=http://0.0.0.0:2400 \
-  --listen-client-urls=http://0.0.0.0:2400 \
-  --initial-cluster=node0=http://0.0.0.0:32766 \
+  --initial-advertise-peer-urls=http://127.0.0.1:32766 \
+  --listen-peer-urls=http://127.0.0.1:32766 \
+  --advertise-client-urls=http://127.0.0.1:2400 \
+  --listen-client-urls=http://127.0.0.1:2400 \
+  --initial-cluster=node0=http://127.0.0.1:32766 \
   --experimental-enable-distributed-tracing=true \
   --experimental-distributed-tracing-address=127.0.0.1:32764 \
   --experimental-distributed-tracing-sampling-rate=1000000 \
@@ -19,7 +19,7 @@ echo $! ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pids/etcd.pid
 cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   jaeger \
   --collector.otlp.enabled=true \
-  --query.http-server.host-port=0.0.0.0:16686 \
+  --query.http-server.host-port=127.0.0.1:16686 \
   --collector.otlp.grpc.host-port=127.0.0.1:32764 \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/jaeger.log \
   2>&1 \
@@ -32,7 +32,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --endpoint-reconciler-type=none \
   --etcd-servers=http://127.0.0.1:2400 \
   --authorization-mode=Node,RBAC \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=32765 \
   --tls-cert-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/admin.crt \
   --tls-private-key-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/admin.key \
@@ -58,7 +58,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-monitor-grace-period=3m20s \
   --kubeconfig=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/kubeconfig.yaml \
   --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=10260 \
   --root-ca-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/ca.crt \
   --service-account-private-key-file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pki/admin.key \
@@ -70,7 +70,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   kube-scheduler \
   --kubeconfig=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/kubeconfig.yaml \
   --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=10250 \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/kube-scheduler.log \
   2>&1 \
@@ -86,7 +86,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --node-ip= \
   --node-name=localhost \
   --node-port=10247 \
-  --server-address=0.0.0.0:10247 \
+  --server-address=127.0.0.1:10247 \
   --node-lease-duration-seconds=200 \
   --tracing-endpoint=127.0.0.1:32764 \
   --tracing-sampling-rate-per-million=1000000 \
@@ -100,7 +100,7 @@ cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   --kubelet-use-node-status-port \
   --kubelet-insecure-tls \
   --metric-resolution=15s \
-  --bind-address=0.0.0.0 \
+  --bind-address=127.0.0.1 \
   --secure-port=32763 \
   --kubeconfig=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/kubeconfig.yaml \
   --authentication-kubeconfig=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/kubeconfig.yaml \
@@ -114,7 +114,7 @@ echo $! ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/pids/metrics-server.pid
 cd <ROOT_DIR>/workdir/clusters/<CLUSTER_NAME> && \
   prometheus \
   --config.file=<ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/prometheus.yaml \
-  --web.listen-address=0.0.0.0:9090 \
+  --web.listen-address=127.0.0.1:9090 \
   ><ROOT_DIR>/workdir/clusters/<CLUSTER_NAME>/logs/prometheus.log \
   2>&1 \
   &

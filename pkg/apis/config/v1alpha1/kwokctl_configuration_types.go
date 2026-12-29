@@ -524,7 +524,7 @@ type KwokctlConfigurationOptions struct {
 	HeartbeatFactor *float64 `json:"heartbeatFactor,omitempty"`
 
 	// BindAddress is the address to bind to.
-	// +default="0.0.0.0"
+	// +default="127.0.0.1"
 	BindAddress string `json:"bindAddress,omitempty"`
 
 	// KubeApiserverCertSANs sets extra Subject Alternative Names for the API Server signing cert.

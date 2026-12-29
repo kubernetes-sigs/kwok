@@ -113,7 +113,7 @@ func SetObjectDefaults_KwokctlConfiguration(in *KwokctlConfiguration) {
 		in.Options.HeartbeatFactor = &ptrVar1
 	}
 	if in.Options.BindAddress == "" {
-		in.Options.BindAddress = "0.0.0.0"
+		in.Options.BindAddress = "127.0.0.1"
 	}
 	if in.Options.DisableQPSLimits == nil {
 		var ptrVar1 bool = false
