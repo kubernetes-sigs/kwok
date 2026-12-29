@@ -67,21 +67,24 @@ type Option struct {
 	annotationSelector labels.Selector
 }
 
-func (o *Option) setup(opts *metav1.ListOptions) {
+// setupSelectors sets only the selectors.
+// The resource version stays as the reflector chose it, so that a watch that was closed
+// resumes from the last event instead of replaying every object.
+func (o *Option) setupSelectors(opts *metav1.ListOptions) {
 	if o.LabelSelector != "" {
 		opts.LabelSelector = o.LabelSelector
 	}
 	if o.FieldSelector != "" {
 		opts.FieldSelector = o.FieldSelector
 	}
-	if !o.EnableListPager || o.EnableStreamWatch {
-		opts.ResourceVersion = "0"
-	}
 }
 
 func (o *Option) toListOptions() metav1.ListOptions {
 	opts := metav1.ListOptions{}
-	o.setup(&opts)
+	o.setupSelectors(&opts)
+	if !o.EnableListPager || o.EnableStreamWatch {
+		opts.ResourceVersion = "0"
+	}
 	return opts
 }
 
