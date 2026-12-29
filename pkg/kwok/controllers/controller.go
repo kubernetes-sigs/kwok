@@ -67,13 +67,12 @@ type Controller struct {
 	// The stages start in random order and other goroutines read them.
 	nodes       atomic.Pointer[NodeController]
 	pods        atomic.Pointer[PodController]
-	nodeLeases  *NodeLeaseController
+	nodeLeases  atomic.Pointer[NodeLeaseController]
 	broadcaster record.EventBroadcaster
 	recorder    record.EventRecorder
 
-	nodeCacheGetter      informer.Getter[*corev1.Node]
-	podCacheGetter       informer.Getter[*corev1.Pod]
-	nodeLeaseCacheGetter informer.Getter[*coordinationv1.Lease]
+	nodeCacheGetter informer.Getter[*corev1.Node]
+	podCacheGetter  informer.Getter[*corev1.Pod]
 
 	onNodeManagedFunc   func(nodeName string)
 	onNodeUnmanagedFunc func(nodeName string)
@@ -224,6 +223,14 @@ func (c *Controller) init(ctx context.Context) (err error) {
 		c.nodeLeasesInformer = informer.NewInformer[*coordinationv1.Lease, *coordinationv1.LeaseList](nodeLeasesCli)
 	}
 
+	if c.conf.NodeLeaseDurationSeconds != 0 {
+		// Not holding the lease means the node is not managed
+		c.readOnlyFunc = func(nodeName string) bool {
+			nodeLeases := c.nodeLeases.Load()
+			return nodeLeases == nil || !nodeLeases.Held(nodeName)
+		}
+	}
+
 	c.patchMeta = patch.NewPatchMetaFromOpenAPI3(c.conf.RESTClient)
 
 	c.podOnNodeManageQueue = queue.NewQueue[string]()
@@ -240,8 +247,7 @@ func (c *Controller) initNodeLeaseController(ctx context.Context) error {
 		return nil
 	}
 
-	var err error
-	c.nodeLeaseCacheGetter, err = c.nodeLeasesInformer.WatchWithCache(ctx, informer.Option{
+	nodeLeaseCacheGetter, err := c.nodeLeasesInformer.WatchWithCache(ctx, informer.Option{
 		FieldSelector: c.manageNodeLeasesWithFieldSelector,
 	}, nil)
 	if err != nil {
@@ -253,13 +259,13 @@ func (c *Controller) initNodeLeaseController(ctx context.Context) error {
 	renewInterval := leaseDuration / 4
 	// https://github.com/kubernetes/component-helpers/blob/d17b6f1e84500ee7062a26f5327dc73cb3e9374a/apimachinery/lease/controller.go#L100
 	renewIntervalJitter := 0.04
-	c.nodeLeases, err = NewNodeLeaseController(NodeLeaseControllerConfig{
+	nodeLeases, err := NewNodeLeaseController(NodeLeaseControllerConfig{
 		Clock:                c.conf.Clock,
 		TypedClient:          c.conf.TypedClient,
 		LeaseDurationSeconds: c.conf.NodeLeaseDurationSeconds,
 		LeaseParallelism:     c.conf.NodeLeaseParallelism,
 		GetLease: func(nodeName string) (*coordinationv1.Lease, bool) {
-			return c.nodeLeaseCacheGetter.GetWithNamespace(nodeName, corev1.NamespaceNodeLease)
+			return nodeLeaseCacheGetter.GetWithNamespace(nodeName, corev1.NamespaceNodeLease)
 		},
 		RenewInterval:       renewInterval,
 		RenewIntervalJitter: renewIntervalJitter,
@@ -288,22 +294,19 @@ func (c *Controller) initNodeLeaseController(ctx context.Context) error {
 		return fmt.Errorf("failed to create node leases controller: %w", err)
 	}
 
-	// Not holding the lease means the node is not managed
-	c.readOnlyFunc = func(nodeName string) bool {
-		return !c.nodeLeases.Held(nodeName)
-	}
+	c.nodeLeases.Store(nodeLeases)
 
 	c.onNodeManagedFunc = func(nodeName string) {
 		// Try to hold the lease
-		c.nodeLeases.TryHold(nodeName)
+		nodeLeases.TryHold(nodeName)
 	}
 	c.onNodeUnmanagedFunc = func(nodeName string) {
-		c.nodeLeases.ReleaseHold(nodeName)
+		nodeLeases.ReleaseHold(nodeName)
 	}
 
 	go c.nodeLeaseSyncWorker(ctx)
 
-	err = c.nodeLeases.Start(ctx)
+	err = nodeLeases.Start(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to start node leases controller: %w", err)
 	}
