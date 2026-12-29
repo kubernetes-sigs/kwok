@@ -31,8 +31,13 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # HEAD^1 is the base of the merge commit of a pull request. A push compares with the commit before it,
+        # which the script fetches, so a push of many commits is compared as a whole.
+        fetch-depth: 2
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
@@ -40,13 +45,20 @@ jobs:
 
     - name: Test Benchmark
       shell: bash
+      env:
+        BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
       run: |
-        ./hack/e2e-test.sh e2e/kwokctl/benchmark
+        # Each case has its limits <case>:<best>:<worst>, which are set from the ratios of repeated runs on this runner.
+        ./hack/benchmark-compare.sh --base-ref "${BASE_REF}" --pairs 3 \
+          e2e/kwokctl/benchmark:1.2:1.5 \
+          e2e/kwokctl/benchmark-hack:1.2:1.5
 
-    - name: Test Benchmark Hack
-      shell: bash
-      run: |
-        ./hack/e2e-test.sh e2e/kwokctl/benchmark-hack
+    - name: Upload results
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: always()
+      with:
+        name: kwok-results-benchmark
+        path: ${{ github.workspace }}/benchmark-results
 
     - name: Upload logs
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

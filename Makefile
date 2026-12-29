@@ -87,7 +87,7 @@ default: help
 ## unit-test: Run unit tests
 .PHONY: unit-test
 unit-test:
-	@$(GO_CMD) test -race ./pkg/...
+	@$(GO_CMD) test -race ./pkg/... ./test/e2e ./test/e2e/benchcmp
 
 ## verify: Verify code
 .PHONY: verify

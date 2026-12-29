@@ -2,6 +2,7 @@
 /bin/
 /artifacts/
 /workdir/
+/benchmark-results/
 *.tgz
 
 # used for the code generators only
