@@ -120,3 +120,24 @@ func Test_shouldRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestIPPoolReobservedAddress(t *testing.T) {
+	cidr, err := utilsnet.ParseCIDR(defaultPodCIDR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := newIPPool(cidr)
+	ip := pool.Get()
+	pool.Put(ip, "old")
+	// A watch update can reclaim a recycled address before the next allocation.
+	pool.Use(ip, "current")
+	pool.Use(ip, "current")
+	pool.Put(ip, "old")
+	if got := pool.Get(); got == ip {
+		t.Fatalf("reused the current owner's address %s", got)
+	}
+	pool.Put(ip, "current")
+	if got := pool.Get(); got != ip {
+		t.Fatalf("after deletion got %s, want %s", got, ip)
+	}
+}

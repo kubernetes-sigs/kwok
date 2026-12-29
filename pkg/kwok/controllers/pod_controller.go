@@ -352,7 +352,6 @@ func (c *PodController) playStage(ctx context.Context, pod *corev1.Pod, stage *l
 			return nil
 		},
 		func(patch *lifecycle.Patch) error {
-			c.markPodIP(ctx, pod)
 			changed, err := checkNeedPatchWithTyped(pod, patch.Data, patch.Type)
 			if err != nil {
 				return fmt.Errorf("failed to check need patch for pod %s: %w", pod.Name, err)
@@ -502,6 +501,11 @@ loop:
 					c.putPodInfo(pod)
 				}
 				if c.need(pod) {
+					// Running pods may never match a stage after a restart. Restore
+					// their IPs as observed, without blocking startup on a pod list.
+					if pod.Status.PodIP != "" || len(pod.Status.PodIPs) != 0 {
+						c.markPodIP(ctx, pod)
+					}
 					if c.readOnly(pod.Spec.NodeName) {
 						logger.Debug("Skip pod",
 							"reason", "read only",
@@ -564,8 +568,25 @@ func (c *PodController) ipPool(cidr string) (*ipPool, error) {
 	}
 
 	pool = newIPPool(ipnet)
-	c.ipPools.Store(cidr, pool)
+	pool, _ = c.ipPools.LoadOrStore(cidr, pool)
 	return pool, nil
+}
+
+// Use the same address spelling as the pool, including for expanded IPv6.
+func podStatusIPs(pod *corev1.Pod) []string {
+	var ips []string
+	if len(pod.Status.PodIPs) == 0 && pod.Status.PodIP != "" {
+		ips = []string{pod.Status.PodIP}
+	}
+	for _, ip := range pod.Status.PodIPs {
+		ips = append(ips, ip.IP)
+	}
+	for i, ip := range ips {
+		if parsed := net.ParseIP(ip); parsed != nil {
+			ips[i] = parsed.String()
+		}
+	}
+	return ips
 }
 
 // recyclingPodIP recycling pod ip
@@ -596,16 +617,7 @@ func (c *PodController) recyclingPodIP(ctx context.Context, pod *corev1.Pod) {
 		cidrs = []string{node.Spec.PodCIDR}
 	}
 
-	ips := make([]string, 0, min(len(pod.Status.PodIPs), 1))
-	if len(pod.Status.PodIPs) != 0 {
-		for _, podIP := range pod.Status.PodIPs {
-			ips = append(ips, podIP.IP)
-		}
-	} else if pod.Status.PodIP != "" {
-		ips = []string{pod.Status.PodIP}
-	}
-
-	for i, ip := range ips {
+	for i, ip := range podStatusIPs(pod) {
 		if i >= len(cidrs) {
 			break
 		}
@@ -618,23 +630,13 @@ func (c *PodController) recyclingPodIP(ctx context.Context, pod *corev1.Pod) {
 				"node", pod.Spec.NodeName,
 			)
 		} else {
-			pool.Put(ip)
+			pool.Put(ip, pod.UID)
 		}
 	}
 }
 
 func (c *PodController) markPodIP(ctx context.Context, pod *corev1.Pod) {
-	// Skip host network
-	if pod.Spec.HostNetwork {
-		return
-	}
-
-	if c.nodeCacheGetter == nil {
-		return
-	}
-
-	_, has := c.nodeGetFunc(pod.Spec.NodeName)
-	if !has {
+	if pod.Spec.HostNetwork || pod.Spec.NodeName == "" || c.nodeCacheGetter == nil {
 		return
 	}
 
@@ -650,18 +652,7 @@ func (c *PodController) markPodIP(ctx context.Context, pod *corev1.Pod) {
 		cidrs = []string{node.Spec.PodCIDR}
 	}
 
-	ips := make([]string, 0, min(len(pod.Status.PodIPs), 1))
-	if len(pod.Status.PodIPs) != 0 {
-		for _, podIP := range pod.Status.PodIPs {
-			ips = append(ips, podIP.IP)
-		}
-	} else if pod.Status.PodIP != "" {
-		ips = []string{pod.Status.PodIP}
-	}
-
-	// Mark the pod IP that existed before the kubelet was started
-
-	for i, ip := range ips {
+	for i, ip := range podStatusIPs(pod) {
 		if i >= len(cidrs) {
 			break
 		}
@@ -674,7 +665,7 @@ func (c *PodController) markPodIP(ctx context.Context, pod *corev1.Pod) {
 				"node", pod.Spec.NodeName,
 			)
 		} else {
-			pool.Use(ip)
+			pool.Use(ip, pod.UID)
 		}
 	}
 }

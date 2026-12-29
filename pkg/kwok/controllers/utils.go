@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,7 +40,7 @@ import (
 
 type ipPool struct {
 	mut    sync.Mutex
-	used   map[string]struct{}
+	used   map[string][]types.UID // observed owners, nil for a newly allocated IP
 	usable map[string]struct{}
 	cidr   *net.IPNet
 	index  int
@@ -47,7 +48,7 @@ type ipPool struct {
 
 func newIPPool(cidr *net.IPNet) *ipPool {
 	return &ipPool{
-		used:   make(map[string]struct{}),
+		used:   make(map[string][]types.UID),
 		usable: make(map[string]struct{}),
 		cidr:   cidr,
 	}
@@ -62,7 +63,7 @@ func (i *ipPool) new() string {
 			continue
 		}
 
-		i.used[ip] = struct{}{}
+		i.used[ip] = nil
 		i.usable[ip] = struct{}{}
 		return ip
 	}
@@ -82,27 +83,38 @@ func (i *ipPool) Get() string {
 		ip = i.new()
 	}
 	delete(i.usable, ip)
-	i.used[ip] = struct{}{}
+	i.used[ip] = nil
 	return ip
 }
 
-func (i *ipPool) Put(ip string) {
+func (i *ipPool) Put(ip string, uid types.UID) {
 	i.mut.Lock()
 	defer i.mut.Unlock()
 	if !i.cidr.Contains(net.ParseIP(ip)) {
+		return
+	}
+	owners := i.used[ip]
+	if n := slices.Index(owners, uid); n >= 0 {
+		owners = slices.Delete(owners, n, n+1)
+	}
+	if len(owners) != 0 {
+		i.used[ip] = owners
 		return
 	}
 	delete(i.used, ip)
 	i.usable[ip] = struct{}{}
 }
 
-func (i *ipPool) Use(ip string) {
+func (i *ipPool) Use(ip string, uid types.UID) {
 	i.mut.Lock()
 	defer i.mut.Unlock()
 	if !i.cidr.Contains(net.ParseIP(ip)) {
 		return
 	}
-	i.used[ip] = struct{}{}
+	delete(i.usable, ip)
+	if owners := i.used[ip]; !slices.Contains(owners, uid) {
+		i.used[ip] = append(owners, uid)
+	}
 }
 
 func labelsParse(selector string) (labels.Selector, error) {
