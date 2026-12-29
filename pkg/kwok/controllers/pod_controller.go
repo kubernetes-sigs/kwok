@@ -43,7 +43,6 @@ import (
 	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
 	utilsmaps "sigs.k8s.io/kwok/pkg/utils/maps"
 	utilsnet "sigs.k8s.io/kwok/pkg/utils/net"
-	"sigs.k8s.io/kwok/pkg/utils/queue"
 	utilsslices "sigs.k8s.io/kwok/pkg/utils/slices"
 	"sigs.k8s.io/kwok/pkg/utils/wait"
 )
@@ -72,9 +71,8 @@ type PodController struct {
 	preprocessChan                        chan informer.Event[*corev1.Pod]
 	playStageParallelism                  uint
 	lifecycle                             resources.Getter[lifecycle.Lifecycle]
-	delayQueue                            queue.WeightDelayingQueue[resourceStageJob[*corev1.Pod]]
+	jobs                                  *stageJobScheduler[*corev1.Pod]
 	backoff                               wait.Backoff
-	delayQueueMapping                     utilsmaps.SyncMap[string, resourceStageJob[*corev1.Pod]]
 	recorder                              record.EventRecorder
 	readOnlyFunc                          func(nodeName string) bool
 	enableMetrics                         bool
@@ -138,7 +136,7 @@ func NewPodController(conf PodControllerConfig) (*PodController, error) {
 		nodeIP:                                conf.NodeIP,
 		defaultCIDR:                           conf.CIDR,
 		nodeGetFunc:                           conf.NodeGetFunc,
-		delayQueue:                            queue.NewWeightDelayingQueue[resourceStageJob[*corev1.Pod]](conf.Clock),
+		jobs:                                  newStageJobScheduler[*corev1.Pod](conf.Clock),
 		backoff:                               defaultBackoff(),
 		lifecycle:                             conf.Lifecycle,
 		playStageParallelism:                  conf.PlayStageParallelism,
@@ -198,7 +196,7 @@ func (c *PodController) preprocessWorker(ctx context.Context) {
 		case event := <-c.preprocessChan:
 			pod := event.Object
 			if event.Type == informer.Deleted {
-				c.cancelJob(log.KObj(pod).String())
+				c.jobs.Cancel(log.KObj(pod).String())
 				continue
 			}
 			err := c.preprocess(ctx, pod)
@@ -223,15 +221,11 @@ func (c *PodController) preprocess(ctx context.Context, pod *corev1.Pod) error {
 		"node", pod.Spec.NodeName,
 	)
 
-	resourceJob, ok := c.delayQueueMapping.Load(key)
-	if ok {
-		if resourceJob.Resource.ResourceVersion == pod.ResourceVersion {
-			logger.Debug("Skip pod",
-				"reason", "resource version not changed",
-				"stage", resourceJob.Stage.Name(),
-			)
-			return nil
-		}
+	if c.jobs.Superseded(key, pod.ResourceVersion) {
+		logger.Debug("Skip pod",
+			"reason", "a job of the same or a newer resource version waits, or our last write is newer",
+		)
+		return nil
 	}
 
 	event := &lifecycle.Event{
@@ -275,9 +269,7 @@ func (c *PodController) preprocess(ctx context.Context, pod *corev1.Pod) error {
 		RetryCount: new(uint64),
 		StepIndex:  new(uint64),
 	}
-	// we add a normal(fresh) stage job with weight 0,
-	// resulting in that it will always be processed with high priority compared to those retry ones
-	c.addStageJob(ctx, item, delay, 0)
+	c.jobs.Offer(item, delay)
 	return nil
 }
 
@@ -286,12 +278,11 @@ func (c *PodController) playStageWorker(ctx context.Context) {
 	logger := log.FromContext(ctx)
 
 	for ctx.Err() == nil {
-		pod, ok := c.delayQueue.GetOrWaitWithDone(ctx.Done())
+		pod, lease, ok := c.jobs.Take(ctx)
 		if !ok {
 			return
 		}
-		c.delayQueueMapping.Delete(pod.Key)
-		remainIndex, err := c.playStage(ctx, pod.Resource, pod.Stage, int(*pod.StepIndex))
+		remainIndex, err := c.playStage(ctx, lease, pod.Resource, pod.Stage, int(*pod.StepIndex))
 		if err != nil {
 			logger.Error("failed to apply stage",
 				"err", err,
@@ -299,6 +290,7 @@ func (c *PodController) playStageWorker(ctx context.Context) {
 				"stage", pod.Stage.Name(),
 			)
 		}
+		var retryAfter *time.Duration
 		if remainIndex >= 0 {
 			atomic.StoreUint64(pod.StepIndex, uint64(remainIndex))
 
@@ -311,14 +303,15 @@ func (c *PodController) playStageWorker(ctx context.Context) {
 			// for failed jobs, we re-push them into the queue with a lower weight
 			// and a backoff period to avoid blocking normal tasks
 			retryDelay := backoffDelayByStep(retryCount, c.backoff)
-			c.addStageJob(ctx, pod, retryDelay, 1)
+			retryAfter = &retryDelay
 		}
+		c.jobs.Done(lease, retryAfter)
 	}
 }
 
 // playStage plays the stage.
 // The returned boolean indicates whether the applying action needs to be retried.
-func (c *PodController) playStage(ctx context.Context, pod *corev1.Pod, stage *lifecycle.Stage, stepIndex int) (int, error) {
+func (c *PodController) playStage(ctx context.Context, lease jobLease, pod *corev1.Pod, stage *lifecycle.Stage, stepIndex int) (int, error) {
 	logger := log.FromContext(ctx)
 	logger = logger.With(
 		"pod", log.KObj(pod),
@@ -366,6 +359,7 @@ func (c *PodController) playStage(ctx context.Context, pod *corev1.Pod, stage *l
 				if err != nil {
 					return fmt.Errorf("failed to patch pod %s: %w", pod.Name, err)
 				}
+				c.jobs.Wrote(lease, result.ResourceVersion)
 			}
 			return nil
 		},
@@ -537,12 +531,13 @@ loop:
 				if c.need(pod) {
 					// Recycling PodIP
 					c.recyclingPodIP(ctx, pod)
+				}
 
-					// Cancel the delay job after the events of the Pod that came before this one
-					select {
-					case c.preprocessChan <- event:
-					case <-ctx.Done():
-					}
+				// Cancel the delay job after the events of the Pod that came before this one,
+				// also when the Pod is not managed any more, so that its state is freed
+				select {
+				case c.preprocessChan <- event:
+				case <-ctx.Done():
 				}
 			}
 		case <-ctx.Done():
@@ -860,24 +855,4 @@ func (c *PodController) List(nodeName string) ([]log.ObjectRef, bool) {
 		return nil, false
 	}
 	return m.Keys(), true
-}
-
-// addStageJob adds a stage to be applied into the underlying weight delay queue and the associated helper map
-func (c *PodController) addStageJob(ctx context.Context, job resourceStageJob[*corev1.Pod], delay time.Duration, weight int) {
-	old, loaded := c.delayQueueMapping.Swap(job.Key, job)
-	if loaded {
-		if !c.delayQueue.Cancel(old) {
-			logger := log.FromContext(ctx)
-			logger.Debug("Failed to cancel stage",
-				"stage", job.Stage.Name(),
-			)
-		}
-	}
-	c.delayQueue.AddWeightAfter(job, weight, delay)
-}
-
-func (c *PodController) cancelJob(key string) {
-	if resourceJob, ok := c.delayQueueMapping.LoadAndDelete(key); ok {
-		c.delayQueue.Cancel(resourceJob)
-	}
 }

@@ -33,12 +33,9 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	clocktesting "k8s.io/utils/clock/testing"
 
-	"sigs.k8s.io/kwok/pkg/apis/internalversion"
-	"sigs.k8s.io/kwok/pkg/config"
 	"sigs.k8s.io/kwok/pkg/config/resources"
 	"sigs.k8s.io/kwok/pkg/utils/informer"
 	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
-	utilsmaps "sigs.k8s.io/kwok/pkg/utils/maps"
 	"sigs.k8s.io/kwok/pkg/utils/wait"
 )
 
@@ -61,15 +58,7 @@ spec:
 
 func deleteLifecycle(t *testing.T, kind string) resources.Getter[lifecycle.Lifecycle] {
 	t.Helper()
-	stage, err := config.UnmarshalWithType[*internalversion.Stage](fmt.Sprintf(deleteStage, kind))
-	if err != nil {
-		t.Fatal(err)
-	}
-	lc, err := lifecycle.NewLifecycle([]*internalversion.Stage{stage})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resources.NewStaticGetter(lc)
+	return stageLifecycle(t, deleteStage, kind)
 }
 
 // recordDeletes returns a function that gives how many deletes were sent for each name.
@@ -102,7 +91,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 type updateThenDelete[T runtime.Object] struct {
 	clock   *clocktesting.FakeClock
 	events  chan<- informer.Event[T]
-	jobs    *utilsmaps.SyncMap[string, resourceStageJob[T]]
+	hasJob  func(key string) bool
 	deleted func() map[string]int
 	newObj  func(name, delay string) T
 	lastKey string
@@ -121,7 +110,7 @@ func (u updateThenDelete[T]) run(t *testing.T) {
 	u.events <- informer.Event[T]{Type: informer.Modified, Object: u.newObj("last", "400ms")}
 
 	// The events are handled in order, so the ones before "last" are done once it has a job.
-	eventually(t, `the job of "last"`, func() bool { _, ok := u.jobs.Load(u.lastKey); return ok })
+	eventually(t, `the job of "last"`, func() bool { return u.hasJob(u.lastKey) })
 
 	// "last" is due after the other jobs and one worker plays them, so the others are played once "last" is deleted.
 	// The step is repeated because the queue can miss a step that comes just before it starts to wait.
@@ -170,7 +159,7 @@ func TestPodControllerUpdateThenDelete(t *testing.T) {
 	updateThenDelete[*corev1.Pod]{
 		clock:   fc,
 		events:  events,
-		jobs:    &pods.delayQueueMapping,
+		hasJob:  pods.jobs.has,
 		deleted: recordDeletes(&cs.Fake, "pods"),
 		newObj: func(name, delay string) *corev1.Pod {
 			now := metav1.Now()
@@ -207,7 +196,7 @@ func TestNodeControllerUpdateThenDelete(t *testing.T) {
 	updateThenDelete[*corev1.Node]{
 		clock:   fc,
 		events:  events,
-		jobs:    &nodes.delayQueueMapping,
+		hasJob:  nodes.jobs.has,
 		deleted: recordDeletes(&cs.Fake, "nodes"),
 		newObj: func(name, delay string) *corev1.Node {
 			now := metav1.Now()
@@ -242,7 +231,7 @@ func TestStageControllerUpdateThenDelete(t *testing.T) {
 	updateThenDelete[*unstructured.Unstructured]{
 		clock:   fc,
 		events:  events,
-		jobs:    &stages.delayQueueMapping,
+		hasJob:  stages.jobs.has,
 		deleted: recordDeletes(&client.Fake, "configmaps"),
 		newObj: func(name, delay string) *unstructured.Unstructured {
 			return &unstructured.Unstructured{Object: map[string]any{
