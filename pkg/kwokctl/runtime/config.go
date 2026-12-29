@@ -72,8 +72,9 @@ type Runtime interface {
 	// InspectComponent inspect the component
 	InspectComponent(ctx context.Context, name string) (ComponentStatus, error)
 
-	// PortForward expose the port of the component
-	PortForward(ctx context.Context, name string, portOrName string, hostPort uint32) (cancel func(), retErr error)
+	// PortForward expose the port of the component.
+	// addresses follows kubectl port-forward --address.
+	PortForward(ctx context.Context, name string, portOrName string, hostPort uint32, addresses []string) (cancel func(), retErr error)
 
 	// Ready check the cluster is ready
 	Ready(ctx context.Context) (bool, error)

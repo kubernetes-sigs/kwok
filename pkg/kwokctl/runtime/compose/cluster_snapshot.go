@@ -274,7 +274,7 @@ func (c *Cluster) KectlInCluster(ctx context.Context, args ...string) error {
 		return err
 	}
 
-	cancel, err := c.PortForward(ctx, consts.ComponentEtcd, "http", unused)
+	cancel, err := c.PortForward(ctx, consts.ComponentEtcd, "http", unused, []string{utilsnet.LocalAddress})
 	if err != nil {
 		return err
 	}

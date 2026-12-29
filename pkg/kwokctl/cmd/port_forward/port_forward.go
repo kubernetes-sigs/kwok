@@ -35,7 +35,8 @@ import (
 )
 
 type flagpole struct {
-	Name string
+	Name    string
+	Address []string
 }
 
 // NewCommand returns a new cobra.Command for forwarding the port
@@ -82,6 +83,7 @@ func NewCommand(ctx context.Context) *cobra.Command {
 			return runE(ctx, flags, args)
 		},
 	}
+	cmd.Flags().StringSliceVar(&flags.Address, "address", []string{"localhost"}, "Addresses to listen on (comma separated). Only accepts IP addresses or localhost as a value. When localhost is supplied, kwokctl will try to bind on both 127.0.0.1 and ::1 and will fail if neither of these addresses are available to bind.")
 	return cmd
 }
 
@@ -113,7 +115,7 @@ func runE(ctx context.Context, flags *flagpole, args []string) error {
 		return err
 	}
 
-	cancel, err := rt.PortForward(ctx, args[0], containerPort, port)
+	cancel, err := rt.PortForward(ctx, args[0], containerPort, port, flags.Address)
 	if err != nil {
 		return err
 	}

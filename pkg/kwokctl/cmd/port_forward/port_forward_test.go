@@ -16,7 +16,21 @@ limitations under the License.
 
 package port_forward
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
+
+func TestAddressFlagDefaultsToLocalhost(t *testing.T) {
+	cmd := NewCommand(context.Background())
+	got, err := cmd.Flags().GetStringSlice("address")
+	if err != nil {
+		t.Fatalf("address flag: %v", err)
+	}
+	if len(got) != 1 || got[0] != "localhost" {
+		t.Fatalf("address flag = %q, want [localhost]", got)
+	}
+}
 
 func TestParseLocalPort(t *testing.T) {
 	tests := []struct {
