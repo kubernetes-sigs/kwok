@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -62,15 +63,16 @@ type Controller struct {
 
 	stagesManager *StagesManager
 
-	nodes       *NodeController
-	pods        *PodController
-	nodeLeases  *NodeLeaseController
+	// nodes and pods are set when their stage is started.
+	// The stages start in random order and other goroutines read them.
+	nodes       atomic.Pointer[NodeController]
+	pods        atomic.Pointer[PodController]
+	nodeLeases  atomic.Pointer[NodeLeaseController]
 	broadcaster record.EventBroadcaster
 	recorder    record.EventRecorder
 
-	nodeCacheGetter      informer.Getter[*corev1.Node]
-	podCacheGetter       informer.Getter[*corev1.Pod]
-	nodeLeaseCacheGetter informer.Getter[*coordinationv1.Lease]
+	nodeCacheGetter informer.Getter[*corev1.Node]
+	podCacheGetter  informer.Getter[*corev1.Pod]
 
 	onNodeManagedFunc   func(nodeName string)
 	onNodeUnmanagedFunc func(nodeName string)
@@ -221,6 +223,14 @@ func (c *Controller) init(ctx context.Context) (err error) {
 		c.nodeLeasesInformer = informer.NewInformer[*coordinationv1.Lease, *coordinationv1.LeaseList](nodeLeasesCli)
 	}
 
+	if c.conf.NodeLeaseDurationSeconds != 0 {
+		// Not holding the lease means the node is not managed
+		c.readOnlyFunc = func(nodeName string) bool {
+			nodeLeases := c.nodeLeases.Load()
+			return nodeLeases == nil || !nodeLeases.Held(nodeName)
+		}
+	}
+
 	c.patchMeta = patch.NewPatchMetaFromOpenAPI3(c.conf.RESTClient)
 
 	c.podOnNodeManageQueue = queue.NewQueue[string]()
@@ -237,8 +247,7 @@ func (c *Controller) initNodeLeaseController(ctx context.Context) error {
 		return nil
 	}
 
-	var err error
-	c.nodeLeaseCacheGetter, err = c.nodeLeasesInformer.WatchWithCache(ctx, informer.Option{
+	nodeLeaseCacheGetter, err := c.nodeLeasesInformer.WatchWithCache(ctx, informer.Option{
 		FieldSelector: c.manageNodeLeasesWithFieldSelector,
 	}, nil)
 	if err != nil {
@@ -250,13 +259,13 @@ func (c *Controller) initNodeLeaseController(ctx context.Context) error {
 	renewInterval := leaseDuration / 4
 	// https://github.com/kubernetes/component-helpers/blob/d17b6f1e84500ee7062a26f5327dc73cb3e9374a/apimachinery/lease/controller.go#L100
 	renewIntervalJitter := 0.04
-	c.nodeLeases, err = NewNodeLeaseController(NodeLeaseControllerConfig{
+	nodeLeases, err := NewNodeLeaseController(NodeLeaseControllerConfig{
 		Clock:                c.conf.Clock,
 		TypedClient:          c.conf.TypedClient,
 		LeaseDurationSeconds: c.conf.NodeLeaseDurationSeconds,
 		LeaseParallelism:     c.conf.NodeLeaseParallelism,
 		GetLease: func(nodeName string) (*coordinationv1.Lease, bool) {
-			return c.nodeLeaseCacheGetter.GetWithNamespace(nodeName, corev1.NamespaceNodeLease)
+			return nodeLeaseCacheGetter.GetWithNamespace(nodeName, corev1.NamespaceNodeLease)
 		},
 		RenewInterval:       renewInterval,
 		RenewIntervalJitter: renewIntervalJitter,
@@ -285,22 +294,19 @@ func (c *Controller) initNodeLeaseController(ctx context.Context) error {
 		return fmt.Errorf("failed to create node leases controller: %w", err)
 	}
 
-	// Not holding the lease means the node is not managed
-	c.readOnlyFunc = func(nodeName string) bool {
-		return !c.nodeLeases.Held(nodeName)
-	}
+	c.nodeLeases.Store(nodeLeases)
 
 	c.onNodeManagedFunc = func(nodeName string) {
 		// Try to hold the lease
-		c.nodeLeases.TryHold(nodeName)
+		nodeLeases.TryHold(nodeName)
 	}
 	c.onNodeUnmanagedFunc = func(nodeName string) {
-		c.nodeLeases.ReleaseHold(nodeName)
+		nodeLeases.ReleaseHold(nodeName)
 	}
 
 	go c.nodeLeaseSyncWorker(ctx)
 
-	err = c.nodeLeases.Start(ctx)
+	err = nodeLeases.Start(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to start node leases controller: %w", err)
 	}
@@ -332,7 +338,7 @@ func (c *Controller) nodeLeaseSyncWorker(ctx context.Context) {
 		}
 
 		// Avoid slow cache synchronization, which may be judged as unmanaged.
-		c.nodes.ManageNode(node)
+		c.nodes.Load().ManageNode(node)
 	}
 }
 
@@ -428,7 +434,8 @@ func (c *Controller) onNodeUnmanaged(nodeName string) {
 }
 
 func (c *Controller) initNodeController(ctx context.Context, lifecycle resources.Getter[lifecycle.Lifecycle]) (err error) {
-	c.nodes, err = NewNodeController(NodeControllerConfig{
+	var nodes *NodeController
+	nodes, err = NewNodeController(NodeControllerConfig{
 		Clock:                                 c.conf.Clock,
 		DynamicClient:                         c.conf.DynamicClient,
 		RESTMapper:                            c.conf.RESTMapper,
@@ -451,7 +458,8 @@ func (c *Controller) initNodeController(ctx context.Context, lifecycle resources
 	if err != nil {
 		return fmt.Errorf("failed to create nodes controller: %w", err)
 	}
-	err = c.nodes.Start(ctx, c.nodesChan)
+	c.nodes.Store(nodes)
+	err = nodes.Start(ctx, c.nodesChan)
 	if err != nil {
 		return fmt.Errorf("failed to start nodes controller: %w", err)
 	}
@@ -459,7 +467,8 @@ func (c *Controller) initNodeController(ctx context.Context, lifecycle resources
 	return nil
 }
 func (c *Controller) initPodController(ctx context.Context, lifecycle resources.Getter[lifecycle.Lifecycle]) (err error) {
-	c.pods, err = NewPodController(PodControllerConfig{
+	var pods *PodController
+	pods, err = NewPodController(PodControllerConfig{
 		Clock:                                 c.conf.Clock,
 		DynamicClient:                         c.conf.DynamicClient,
 		RESTMapper:                            c.conf.RESTMapper,
@@ -473,11 +482,12 @@ func (c *Controller) initPodController(ctx context.Context, lifecycle resources.
 		Lifecycle:                             lifecycle,
 		PlayStageParallelism:                  c.conf.PodPlayStageParallelism,
 		NodeGetFunc: func(nodeName string) (*NodeInfo, bool) {
-			if c.nodes == nil {
+			nodes := c.nodes.Load()
+			if nodes == nil {
 				return nil, false
 			}
 
-			return c.nodes.Get(nodeName)
+			return nodes.Get(nodeName)
 		},
 		FuncMap:       c.conf.FuncMap,
 		Recorder:      c.recorder,
@@ -488,7 +498,8 @@ func (c *Controller) initPodController(ctx context.Context, lifecycle resources.
 		return fmt.Errorf("failed to create pods controller: %w", err)
 	}
 
-	err = c.pods.Start(ctx, c.podsChan)
+	c.pods.Store(pods)
+	err = pods.Start(ctx, c.podsChan)
 	if err != nil {
 		return fmt.Errorf("failed to start pods controller: %w", err)
 	}
@@ -603,18 +614,20 @@ func (c *Controller) podsOnNodeSyncWorker(ctx context.Context) {
 
 // ListNodes returns all nodes
 func (c *Controller) ListNodes() []string {
-	if c.nodes == nil {
+	nodes := c.nodes.Load()
+	if nodes == nil {
 		return nil
 	}
-	return c.nodes.List()
+	return nodes.List()
 }
 
 // ListPods returns all pods on the given node
 func (c *Controller) ListPods(nodeName string) ([]log.ObjectRef, bool) {
-	if c.pods == nil {
+	pods := c.pods.Load()
+	if pods == nil {
 		return nil, false
 	}
-	return c.pods.List(nodeName)
+	return pods.List(nodeName)
 }
 
 // GetPodCache returns the pod cache
@@ -629,10 +642,11 @@ func (c *Controller) GetNodeCache() informer.Getter[*corev1.Node] {
 
 // StartedContainersTotal returns the total number of containers started
 func (c *Controller) StartedContainersTotal(nodeName string) int64 {
-	if c.nodes == nil {
+	nodes := c.nodes.Load()
+	if nodes == nil {
 		return 0
 	}
-	nodeInfo, ok := c.nodes.Get(nodeName)
+	nodeInfo, ok := nodes.Get(nodeName)
 	if !ok {
 		return 0
 	}

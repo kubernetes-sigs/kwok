@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,7 +33,9 @@ import (
 	podfast "sigs.k8s.io/kwok/kustomize/stage/pod/fast"
 	"sigs.k8s.io/kwok/pkg/apis/internalversion"
 	"sigs.k8s.io/kwok/pkg/config"
+	"sigs.k8s.io/kwok/pkg/config/resources"
 	"sigs.k8s.io/kwok/pkg/log"
+	"sigs.k8s.io/kwok/pkg/utils/lifecycle"
 	"sigs.k8s.io/kwok/pkg/utils/slices"
 	"sigs.k8s.io/kwok/pkg/utils/wait"
 )
@@ -255,5 +258,148 @@ func TestController(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestControllerStartWithPods starts the controller when a pod is on a node already.
+// The pod controller reads the node controller while the node stage can still be starting.
+// The race detector reports this if the two are not synchronized.
+func TestControllerStartWithPods(t *testing.T) {
+	nodeInit, err := config.UnmarshalWithType[*internalversion.Stage](nodefast.DefaultNodeInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	podReady, err := config.UnmarshalWithType[*internalversion.Stage](podfast.DefaultPodReady)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 20 {
+		client := fake.NewClientset(
+			&corev1.Node{Name: "node-0"},
+			&corev1.Pod{
+				Name: "pod-0", Namespace: "default",
+				Spec:   corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "app", Image: "nginx"}}},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			},
+		)
+		ctr, err := NewController(Config{
+			TypedClient:    client,
+			ManageAllNodes: true,
+			LocalStages: map[internalversion.StageResourceRef][]*internalversion.Stage{
+				podRef:  {podReady},
+				nodeRef: {nodeInit},
+			},
+			CIDR:                      "10.0.0.0/24",
+			NodePlayStageParallelism:  1,
+			PodPlayStageParallelism:   1,
+			PodsOnNodeSyncParallelism: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		if err := ctr.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		err = wait.Poll(ctx, func(ctx context.Context) (bool, error) {
+			pod, err := client.CoreV1().Pods("default").Get(ctx, "pod-0", metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			return pod.Status.Phase == corev1.PodRunning, nil
+		}, wait.WithInterval(10*time.Millisecond), wait.WithImmediate())
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestControllerPodStageBeforeNodeStage starts the pod controller first,
+// while another instance holds the lease of the node.
+// The pod controller must leave the pods of that node alone.
+func TestControllerPodStageBeforeNodeStage(t *testing.T) {
+	nodeInit, err := config.UnmarshalWithType[*internalversion.Stage](nodefast.DefaultNodeInit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	podReady, err := config.UnmarshalWithType[*internalversion.Stage](podfast.DefaultPodReady)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	holder := "other"
+	duration := int32(40)
+	renewTime := metav1.NewMicroTime(time.Now())
+	client := fake.NewClientset(
+		&corev1.Node{Name: "node-0"},
+		&coordinationv1.Lease{
+			Name: "node-0", Namespace: corev1.NamespaceNodeLease,
+			Spec: coordinationv1.LeaseSpec{
+				HolderIdentity:       &holder,
+				LeaseDurationSeconds: &duration,
+				RenewTime:            &renewTime,
+			},
+		},
+	)
+	ctr, err := NewController(Config{
+		TypedClient:               client,
+		ManageAllNodes:            true,
+		CIDR:                      "10.0.0.0/24",
+		ID:                        "self",
+		NodeLeaseDurationSeconds:  40,
+		NodeLeaseParallelism:      1,
+		NodePlayStageParallelism:  1,
+		PodPlayStageParallelism:   1,
+		PodsOnNodeSyncParallelism: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := ctr.init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []struct {
+		ref   internalversion.StageResourceRef
+		stage *internalversion.Stage
+	}{{podRef, podReady}, {nodeRef, nodeInit}} {
+		lc, err := lifecycle.NewLifecycle([]*internalversion.Stage{stage.stage})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctr.startStageController(ctx, stage.ref, resources.NewStaticGetter(lc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	err = wait.Poll(ctx, func(context.Context) (bool, error) {
+		return len(ctr.ListNodes()) != 0, nil
+	}, wait.WithInterval(10*time.Millisecond), wait.WithImmediate())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create the pod after the node is known, so the pod controller does not skip it for that.
+	_, err = client.CoreV1().Pods("default").Create(ctx, &corev1.Pod{
+		Name: "pod-0", Namespace: "default",
+		Spec:   corev1.PodSpec{NodeName: "node-0", Containers: []corev1.Container{{Name: "app", Image: "nginx"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(time.Second)
+	pod, err := client.CoreV1().Pods("default").Get(ctx, "pod-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Status.Phase != corev1.PodPending {
+		t.Fatalf("pod phase = %s, want %s", pod.Status.Phase, corev1.PodPending)
 	}
 }
